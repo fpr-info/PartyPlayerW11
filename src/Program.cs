@@ -1,4 +1,12 @@
-﻿// PartyPlayer – portabler MP3-Player mit Überblendung
+﻿// PartyPlayer W11 – portabler MP3-Player mit Überblendung
+// Copyright (C) 2026 fpr-info.de – https://fpr-info.de/partyplayer-w11/
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the
+// GNU Affero General Public License as published by the Free Software Foundation, version 3.
+// This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+// without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See the GNU Affero General Public License for more details: https://www.gnu.org/licenses/agpl-3.0.html
+//
 // Kompiliert mit dem in Windows enthaltenen C#-Compiler (.NET Framework 4.x), siehe build.cmd
 using System;
 using System.Collections.Generic;
@@ -13,10 +21,11 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyTitle("PartyPlayer")]
-[assembly: System.Reflection.AssemblyProduct("PartyPlayer")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
+[assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
+[assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
 
 namespace PartyPlayer
 {
@@ -815,6 +824,57 @@ namespace PartyPlayer
         }
     }
 
+    // ------------------------------------------------------------------ Info-Fenster
+    class AboutForm : Form
+    {
+        public const string Website = "https://fpr-info.de/partyplayer-w11/";
+        public const string LicenseUrl = "https://www.gnu.org/licenses/agpl-3.0.html";
+
+        public static void Open(string url) { try { Process.Start(url); } catch { } }
+
+        public AboutForm()
+        {
+            Color bg = Color.FromArgb(24, 24, 32), fg = Color.FromArgb(235, 235, 240), dim = Color.FromArgb(150, 150, 165), accent = Color.FromArgb(255, 80, 140);
+            Text = "Info – PartyPlayer W11";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = bg; ForeColor = fg;
+            Font = new Font("Segoe UI", 9.5f);
+            ClientSize = new Size(440, 330);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            Version v = typeof(AboutForm).Assembly.GetName().Version;
+            int y = 20;
+            Func<string, float, FontStyle, Color, int, Label> add = (text, size, st, c, h) =>
+            {
+                Label l = new Label { Text = text, Font = new Font("Segoe UI", size, st), ForeColor = c, Location = new Point(24, y), Size = new Size(392, h), UseMnemonic = false };
+                Controls.Add(l); y += h; return l;
+            };
+            add("PartyPlayer W11", 18f, FontStyle.Bold, fg, 38);
+            add("Version " + v.Major + "." + v.Minor + "." + v.Build, 10f, FontStyle.Regular, accent, 28);
+            add("Portabler MP3-Player mit Überblendung – spielt alle MP3s eines Ordners ohne Pausen zwischen den Liedern.", 9.5f, FontStyle.Regular, dim, 44);
+
+            y += 4;
+            add("Website", 8.5f, FontStyle.Bold, accent, 20);
+            LinkLabel site = new LinkLabel { Text = "fpr-info.de/partyplayer-w11", Location = new Point(24, y), AutoSize = true, LinkColor = fg, ActiveLinkColor = accent, VisitedLinkColor = fg };
+            site.LinkClicked += delegate { Open(Website); };
+            Controls.Add(site); y += 30;
+
+            add("Lizenz", 8.5f, FontStyle.Bold, accent, 20);
+            LinkLabel lic = new LinkLabel { Text = "GNU Affero General Public License v3.0 (AGPL-3.0)", Location = new Point(24, y), AutoSize = true, LinkColor = fg, ActiveLinkColor = accent, VisitedLinkColor = fg };
+            lic.LinkClicked += delegate { Open(LicenseUrl); };
+            Controls.Add(lic); y += 24;
+            add("Freie Software ohne jede Gewährleistung. Weitergabe und Änderung sind unter den Bedingungen der AGPL-3.0 erlaubt.", 8.5f, FontStyle.Regular, dim, 36);
+
+            Button ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Size = new Size(90, 30), Location = new Point(ClientSize.Width - 114, ClientSize.Height - 46), FlatStyle = FlatStyle.Flat, BackColor = accent, ForeColor = Color.White };
+            ok.FlatAppearance.BorderSize = 0;
+            Controls.Add(ok);
+            AcceptButton = ok; CancelButton = ok;
+        }
+    }
+
     // ------------------------------------------------------------------ Einstellungen (portabel)
     class Settings
     {
@@ -1023,7 +1083,9 @@ namespace PartyPlayer
             Label lv = new Label { Text = "🔊", Font = new Font("Segoe UI Symbol", 13f), AutoSize = true, Margin = new Padding(18, 10, 0, 0) };
             volume = new TrackBar { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None, Width = 170, Margin = new Padding(0, 8, 0, 0), BackColor = Bg2 };
             volume.ValueChanged += delegate { if (!fading) cur.Volume = volume.Value; };
-            ctl.Controls.AddRange(new Control[] { btnPrev, btnPlay, btnPause, btnStop, btnNext, lv, volume });
+            Button btnInfo = MkButton("ⓘ", "Info: Version, Website und Lizenz", delegate { using (AboutForm a = new AboutForm()) a.ShowDialog(this); });
+            btnInfo.Margin = new Padding(24, 0, 0, 0);
+            ctl.Controls.AddRange(new Control[] { btnPrev, btnPlay, btnPause, btnStop, btnNext, lv, volume, btnInfo });
 
             // Optionen
             FlowLayoutPanel opt = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, BackColor = Bg2, Padding = new Padding(14, 2, 14, 8) };
@@ -1058,6 +1120,9 @@ namespace PartyPlayer
             StatusStrip ss = new StatusStrip { BackColor = Bg, ForeColor = Dim, SizingGrip = true };
             status = new ToolStripStatusLabel { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
             ss.Items.Add(status);
+            ToolStripStatusLabel web = new ToolStripStatusLabel("fpr-info.de") { IsLink = true, LinkColor = Accent, ActiveLinkColor = Fg, LinkBehavior = LinkBehavior.HoverUnderline, ToolTipText = "Projektseite öffnen" };
+            web.Click += delegate { AboutForm.Open(AboutForm.Website); };
+            ss.Items.Add(web);
             lblFolder = new Label(); // Platzhalter (Pfad steht in der Statuszeile)
 
             Controls.Add(list);

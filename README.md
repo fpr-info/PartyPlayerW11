@@ -1,8 +1,8 @@
-# PartyPlayer
+# PartyPlayer W11
 
 Ein portabler MP3-Player für Windows, der alle MP3-Dateien eines Ordners **ohne Pause, mit einstellbarer Überblendung** abspielt – ideal für Partys.
 
-Eine einzelne `PartyPlayer.exe` (~45 KB): keine Installation, keine zusätzlichen DLLs. Einfach starten, z. B. vom USB-Stick.
+Eine einzelne `PartyPlayer.exe` (~60 KB): keine Installation, keine zusätzlichen DLLs. Einfach starten, z. B. vom USB-Stick.
 
 ![PartyPlayer – Wiedergabe mit Anzeige des nächsten Titels](docs/screenshot-main.png)
 
@@ -22,6 +22,7 @@ Während der Überblendung zeigt die Kopfzeile den Übergang an; der neue Titel 
 - Doppelklick auf einen Titel in der Playlist startet ihn (mit kurzer Überblendung)
 - Globale **Medientasten** der Tastatur, Leertaste = Play/Pause, Strg+←/→ = Zurück/Vor
 - Ordner per Drag & Drop ins Fenster ziehen oder als Parameter übergeben: `PartyPlayer.exe "D:\Musik"`
+- **Info-Fenster** (ⓘ-Knopf) mit Version, Link zur Projektseite und Lizenz; Link auf fpr-info.de auch unten rechts in der Statuszeile
 - Einstellungen werden portabel in `PartyPlayer.ini` neben der EXE gespeichert (falls dort nicht schreibbar: `%APPDATA%\PartyPlayer`)
 
 ## Voraussetzungen
@@ -35,7 +36,7 @@ Fehlt eine Komponente, meldet PartyPlayer das beim Start und bietet an, die pass
 
 ## Download
 
-Die fertige `PartyPlayer.exe` liegt unter [Releases](../../releases).
+Die fertige `PartyPlayer.exe` liegt unter [Releases](../../releases). Projektseite mit Beschreibung und Download: [fpr-info.de/partyplayer-w11](https://fpr-info.de/partyplayer-w11/)
 
 ## Selbst bauen
 
@@ -46,3 +47,9 @@ build.cmd
 ```
 
 Die EXE landet in `dist\PartyPlayer.exe`.
+
+## Lizenz
+
+PartyPlayer W11 ist freie Software unter der **GNU Affero General Public License v3.0** (AGPL-3.0), siehe [LICENSE](LICENSE). Das Programm wird ohne jede Gewährleistung bereitgestellt.
+
+![PartyPlayer – Info-Fenster mit Version, Website und Lizenz](docs/screenshot-info.png)
