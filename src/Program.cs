@@ -1,4 +1,4 @@
-// PartyPlayer – portabler MP3-Player mit Überblendung
+﻿// PartyPlayer – portabler MP3-Player mit Überblendung
 // Kompiliert mit dem in Windows enthaltenen C#-Compiler (.NET Framework 4.x), siehe build.cmd
 using System;
 using System.Collections.Generic;
@@ -15,8 +15,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
 
 namespace PartyPlayer
 {
@@ -90,10 +90,25 @@ namespace PartyPlayer
     {
         public string Path, FileName, Title, Artist;
         public DateTime Modified;
+        TrackDetails details;
 
         public string Display
         {
             get { return string.IsNullOrEmpty(Artist) ? Title : Artist + " – " + Title; }
+        }
+
+        // Detailinfos werden erst bei Bedarf gelesen (nur aktueller/nächster Titel)
+        public TrackDetails Details
+        {
+            get
+            {
+                if (details == null)
+                {
+                    try { details = TrackDetails.Read(Path); }
+                    catch { details = new TrackDetails(); }
+                }
+                return details;
+            }
         }
 
         public static Track FromFile(string path)
@@ -102,8 +117,10 @@ namespace PartyPlayer
             t.Path = path;
             t.FileName = System.IO.Path.GetFileName(path);
             try { t.Modified = File.GetLastWriteTime(path); } catch { }
+            Dictionary<string, string> tags = null;
+            try { long dummy; tags = Id3.Read(path, false, out dummy); } catch { }
             string title = null, artist = null;
-            try { Id3.Read(path, out title, out artist); } catch { }
+            if (tags != null) { tags.TryGetValue("TIT2", out title); tags.TryGetValue("TPE1", out artist); }
             if (string.IsNullOrEmpty(title))
             {
                 string n = System.IO.Path.GetFileNameWithoutExtension(path);
@@ -117,11 +134,112 @@ namespace PartyPlayer
         }
     }
 
+    class TrackDetails
+    {
+        public string Album, Year, Genre, TrackNo;
+        public int Bitrate;          // kbit/s (bei VBR: Durchschnitt)
+        public bool Vbr;
+        public int SampleRate;       // Hz
+        public string Channels;      // Stereo, Joint Stereo, Mono …
+        public string Version;       // MPEG-1 Layer III …
+        public double Duration;      // Sekunden
+        public long FileSize;
+
+        public string FormatLine
+        {
+            get
+            {
+                List<string> p = new List<string>();
+                if (Bitrate > 0) p.Add(Bitrate + " kbit/s " + (Vbr ? "VBR" : "CBR"));
+                if (SampleRate > 0) p.Add((SampleRate / 1000.0).ToString("0.#") + " kHz");
+                if (!string.IsNullOrEmpty(Channels)) p.Add(Channels);
+                return p.Count == 0 ? "–" : string.Join(" · ", p.ToArray());
+            }
+        }
+
+        public static TrackDetails Read(string path)
+        {
+            TrackDetails d = new TrackDetails();
+            long audioStart;
+            Dictionary<string, string> tags = Id3.Read(path, true, out audioStart);
+            string v;
+            if (tags.TryGetValue("TALB", out v)) d.Album = v;
+            if (tags.TryGetValue("TDRC", out v) || tags.TryGetValue("TYER", out v)) d.Year = v.Length > 4 ? v.Substring(0, 4) : v;
+            if (tags.TryGetValue("TCON", out v)) d.Genre = Id3.GenreName(v);
+            if (tags.TryGetValue("TRCK", out v)) d.TrackNo = v;
+
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                d.FileSize = fs.Length;
+                long audioEnd = fs.Length;
+                if (fs.Length > 128)
+                {
+                    byte[] t = new byte[3];
+                    fs.Seek(-128, SeekOrigin.End);
+                    fs.Read(t, 0, 3);
+                    if (t[0] == 'T' && t[1] == 'A' && t[2] == 'G') audioEnd -= 128;
+                }
+                fs.Seek(audioStart, SeekOrigin.Begin);
+                byte[] b = new byte[64 * 1024];
+                int n = fs.Read(b, 0, b.Length);
+                for (int i = 0; i + 4 < n; i++)
+                {
+                    if (b[i] != 0xFF || (b[i + 1] & 0xE0) != 0xE0) continue;
+                    int verBits = (b[i + 1] >> 3) & 3;     // 3 = MPEG1, 2 = MPEG2, 0 = MPEG2.5
+                    int layerBits = (b[i + 1] >> 1) & 3;   // 1 = Layer III
+                    int brIdx = (b[i + 2] >> 4) & 15;
+                    int srIdx = (b[i + 2] >> 2) & 3;
+                    int chMode = (b[i + 3] >> 6) & 3;
+                    if (verBits == 1 || layerBits == 0 || brIdx == 0 || brIdx == 15 || srIdx == 3) continue;
+                    bool mpeg1 = verBits == 3;
+                    int[] br1 = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 };
+                    int[] br2 = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160 };
+                    int[] sr = { 44100, 48000, 32000 };
+                    int bitrate = layerBits == 1 ? (mpeg1 ? br1[brIdx] : br2[brIdx]) : 0;
+                    int samplerate = sr[srIdx] / (mpeg1 ? 1 : verBits == 2 ? 2 : 4);
+                    int samplesPerFrame = layerBits == 1 ? (mpeg1 ? 1152 : 576) : 1152;
+                    d.Version = (mpeg1 ? "MPEG-1" : verBits == 2 ? "MPEG-2" : "MPEG-2.5") + " Layer " + (layerBits == 1 ? "III" : layerBits == 2 ? "II" : "I");
+                    d.SampleRate = samplerate;
+                    d.Channels = chMode == 0 ? "Stereo" : chMode == 1 ? "Joint Stereo" : chMode == 2 ? "Dual Channel" : "Mono";
+                    d.Bitrate = bitrate;
+
+                    // Xing/Info- oder VBRI-Header im ersten Frame → genaue Länge
+                    int sideInfo = mpeg1 ? (chMode == 3 ? 17 : 32) : (chMode == 3 ? 9 : 17);
+                    int x = i + 4 + sideInfo;
+                    long frames = 0;
+                    if (x + 12 <= n && (Id3.Ascii(b, x, 4) == "Xing" || Id3.Ascii(b, x, 4) == "Info"))
+                    {
+                        d.Vbr = Id3.Ascii(b, x, 4) == "Xing";
+                        int flags = (b[x + 4] << 24) | (b[x + 5] << 16) | (b[x + 6] << 8) | b[x + 7];
+                        if ((flags & 1) != 0) frames = ((long)b[x + 8] << 24) | ((long)b[x + 9] << 16) | ((long)b[x + 10] << 8) | b[x + 11];
+                    }
+                    else if (i + 36 + 18 <= n && Id3.Ascii(b, i + 36, 4) == "VBRI")
+                    {
+                        d.Vbr = true;
+                        int y = i + 36 + 14;
+                        frames = ((long)b[y] << 24) | ((long)b[y + 1] << 16) | ((long)b[y + 2] << 8) | b[y + 3];
+                    }
+                    long audioBytes = audioEnd - (audioStart + i);
+                    if (frames > 0 && samplerate > 0)
+                    {
+                        d.Duration = (double)frames * samplesPerFrame / samplerate;
+                        if (d.Vbr && d.Duration > 0) d.Bitrate = (int)Math.Round(audioBytes * 8 / d.Duration / 1000);
+                    }
+                    else if (bitrate > 0) d.Duration = audioBytes * 8.0 / (bitrate * 1000.0);
+                    break;
+                }
+            }
+            return d;
+        }
+    }
+
     static class Id3
     {
-        public static void Read(string path, out string title, out string artist)
+        // Liest ID3v2 (2.2/2.3/2.4) und ID3v1. Schlüssel sind v2.3-Frame-IDs (TIT2, TPE1, TALB, TYER, TDRC, TCON, TRCK).
+        public static Dictionary<string, string> Read(string path, bool all, out long audioStart)
         {
-            title = null; artist = null;
+            Dictionary<string, string> tags = new Dictionary<string, string>();
+            audioStart = 0;
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 byte[] h = new byte[10];
@@ -129,27 +247,40 @@ namespace PartyPlayer
                 {
                     int ver = h[3];
                     int flags = h[5];
-                    int size = (h[6] << 21) | (h[7] << 14) | (h[8] << 7) | h[9];
-                    size = Math.Min(size, 4 * 1024 * 1024);
+                    int fullSize = (h[6] << 21) | (h[7] << 14) | (h[8] << 7) | h[9];
+                    audioStart = 10 + fullSize + ((flags & 0x10) != 0 ? 10 : 0);
+                    int size = Math.Min(fullSize, 4 * 1024 * 1024);
                     byte[] b = new byte[size];
                     int read = 0, r;
                     while (read < size && (r = fs.Read(b, read, size - read)) > 0) read += r;
                     if ((flags & 0x80) != 0 && ver < 4) b = Unsync(b, read); else if (read < size) Array.Resize(ref b, read);
-                    ParseV2(b, ver, flags, ref title, ref artist);
+                    ParseV2(b, ver, flags, tags, all);
                 }
-                if ((string.IsNullOrEmpty(title) || string.IsNullOrEmpty(artist)) && fs.Length > 128)
+                if (fs.Length > 128 + audioStart)
                 {
                     byte[] t = new byte[128];
                     fs.Seek(-128, SeekOrigin.End);
                     if (fs.Read(t, 0, 128) == 128 && t[0] == 'T' && t[1] == 'A' && t[2] == 'G')
                     {
                         Encoding enc = Encoding.GetEncoding(1252);
-                        if (string.IsNullOrEmpty(title)) title = Clean(enc.GetString(t, 3, 30));
-                        if (string.IsNullOrEmpty(artist)) artist = Clean(enc.GetString(t, 33, 30));
+                        AddIfMissing(tags, "TIT2", Clean(enc.GetString(t, 3, 30)));
+                        AddIfMissing(tags, "TPE1", Clean(enc.GetString(t, 33, 30)));
+                        AddIfMissing(tags, "TALB", Clean(enc.GetString(t, 63, 30)));
+                        AddIfMissing(tags, "TYER", Clean(enc.GetString(t, 93, 4)));
+                        if (t[127] < Genres.Length) AddIfMissing(tags, "TCON", Genres[t[127]]);
+                        if (t[125] == 0 && t[126] != 0) AddIfMissing(tags, "TRCK", t[126].ToString());
                     }
                 }
             }
+            return tags;
         }
+
+        static void AddIfMissing(Dictionary<string, string> d, string k, string v)
+        {
+            if (!string.IsNullOrEmpty(v) && !d.ContainsKey(k)) d[k] = v;
+        }
+
+        public static string Ascii(byte[] b, int off, int len) { return Encoding.ASCII.GetString(b, off, len); }
 
         static byte[] Unsync(byte[] b, int len)
         {
@@ -162,7 +293,13 @@ namespace PartyPlayer
             return o.ToArray();
         }
 
-        static void ParseV2(byte[] b, int ver, int flags, ref string title, ref string artist)
+        static readonly Dictionary<string, string> V22 = new Dictionary<string, string>
+        {
+            { "TT2", "TIT2" }, { "TP1", "TPE1" }, { "TAL", "TALB" }, { "TYE", "TYER" }, { "TCO", "TCON" }, { "TRK", "TRCK" }
+        };
+        static readonly string[] Wanted = { "TIT2", "TPE1", "TALB", "TYER", "TDRC", "TCON", "TRCK" };
+
+        static void ParseV2(byte[] b, int ver, int flags, Dictionary<string, string> tags, bool all)
         {
             int p = 0;
             if ((flags & 0x40) != 0 && ver >= 3 && b.Length >= 4)
@@ -177,12 +314,14 @@ namespace PartyPlayer
                 string id; int fsz; int fflags = 0;
                 if (ver == 2)
                 {
-                    id = Encoding.ASCII.GetString(b, p, 3);
+                    id = Ascii(b, p, 3);
                     fsz = (b[p + 3] << 16) | (b[p + 4] << 8) | b[p + 5];
+                    string mapped;
+                    if (V22.TryGetValue(id, out mapped)) id = mapped;
                 }
                 else
                 {
-                    id = Encoding.ASCII.GetString(b, p, 4);
+                    id = Ascii(b, p, 4);
                     if (ver == 4) fsz = (b[p + 4] << 21) | (b[p + 5] << 14) | (b[p + 6] << 7) | b[p + 7];
                     else fsz = (b[p + 4] << 24) | (b[p + 5] << 16) | (b[p + 6] << 8) | b[p + 7];
                     fflags = b[p + 9];
@@ -191,12 +330,12 @@ namespace PartyPlayer
                 if (fsz <= 0 || ds + fsz > b.Length) break;
                 int dlen = fsz;
                 if (ver == 4 && (fflags & 0x01) != 0) { ds += 4; dlen -= 4; }
-                if (dlen > 0)
+                if (dlen > 0 && Array.IndexOf(Wanted, id) >= 0 && !tags.ContainsKey(id))
                 {
-                    if ((id == "TIT2" || id == "TT2") && string.IsNullOrEmpty(title)) title = Text(b, ds, dlen);
-                    else if ((id == "TPE1" || id == "TP1") && string.IsNullOrEmpty(artist)) artist = Text(b, ds, dlen);
+                    string s = Text(b, ds, dlen);
+                    if (!string.IsNullOrEmpty(s)) tags[id] = s;
                 }
-                if (!string.IsNullOrEmpty(title) && !string.IsNullOrEmpty(artist)) return;
+                if (!all && tags.ContainsKey("TIT2") && tags.ContainsKey("TPE1")) return;
                 p = p + hdr + fsz;
             }
         }
@@ -229,6 +368,28 @@ namespace PartyPlayer
             s = s.Trim();
             return s.Length == 0 ? null : s;
         }
+
+        // "(17)", "17" oder "(17)Rock" → "Rock"
+        public static string GenreName(string g)
+        {
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(g, @"^\(?(\d+)\)?(.*)$");
+            if (m.Success)
+            {
+                if (m.Groups[2].Value.Trim().Length > 0) return m.Groups[2].Value.Trim();
+                int i = int.Parse(m.Groups[1].Value);
+                return i < Genres.Length ? Genres[i] : g;
+            }
+            return g;
+        }
+
+        public static readonly string[] Genres = {
+            "Blues","Classic Rock","Country","Dance","Disco","Funk","Grunge","Hip-Hop","Jazz","Metal","New Age","Oldies","Other","Pop","R&B","Rap",
+            "Reggae","Rock","Techno","Industrial","Alternative","Ska","Death Metal","Pranks","Soundtrack","Euro-Techno","Ambient","Trip-Hop","Vocal",
+            "Jazz+Funk","Fusion","Trance","Classical","Instrumental","Acid","House","Game","Sound Clip","Gospel","Noise","Alternative Rock","Bass",
+            "Soul","Punk","Space","Meditative","Instrumental Pop","Instrumental Rock","Ethnic","Gothic","Darkwave","Techno-Industrial","Electronic",
+            "Pop-Folk","Eurodance","Dream","Southern Rock","Comedy","Cult","Gangsta","Top 40","Christian Rap","Pop/Funk","Jungle","Native American",
+            "Cabaret","New Wave","Psychedelic","Rave","Showtunes","Trailer","Lo-Fi","Tribal","Acid Punk","Acid Jazz","Polka","Retro","Musical",
+            "Rock & Roll","Hard Rock" };
     }
 
     // ------------------------------------------------------------------ Abspiel-Deck (WMP-COM)
@@ -374,6 +535,286 @@ namespace PartyPlayer
         }
     }
 
+    // ------------------------------------------------------------------ Pegel der Audioausgabe (Windows Core Audio)
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCom { }
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint);
+    }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+    }
+
+    [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioMeterInformation
+    {
+        [PreserveSig] int GetPeakValue(out float peak);
+        [PreserveSig] int GetMeteringChannelCount(out int count);
+        [PreserveSig] int GetChannelsPeakValues(int count, [Out, MarshalAs(UnmanagedType.LPArray)] float[] peaks);
+    }
+
+    // Liest den Spitzenpegel des Standard-Ausgabegeräts. Fehlt Core Audio, liefert es einfach 0.
+    class AudioMeter
+    {
+        IAudioMeterInformation meter;
+        DateTime lastAcquire = DateTime.MinValue;
+        float[] buf = new float[8];
+
+        void Acquire()
+        {
+            lastAcquire = DateTime.Now;
+            meter = null;
+            try
+            {
+                IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+                IMMDevice dev;
+                if (en.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out dev) != 0 || dev == null) return;
+                Guid iid = typeof(IAudioMeterInformation).GUID;
+                object o;
+                if (dev.Activate(ref iid, 23 /*CLSCTX_ALL*/, IntPtr.Zero, out o) == 0) meter = o as IAudioMeterInformation;
+            }
+            catch { meter = null; }
+        }
+
+        // Liefert linken/rechten Spitzenpegel 0..1
+        public void Read(out float left, out float right)
+        {
+            left = right = 0;
+            // Standardgerät kann gewechselt werden (z. B. Kopfhörer) → regelmäßig neu holen
+            if (meter == null || (DateTime.Now - lastAcquire).TotalSeconds > 3) Acquire();
+            if (meter == null) return;
+            try
+            {
+                int n;
+                if (meter.GetMeteringChannelCount(out n) == 0 && n >= 1 && n <= buf.Length && meter.GetChannelsPeakValues(n, buf) == 0)
+                {
+                    left = buf[0];
+                    right = n >= 2 ? buf[1] : buf[0];
+                }
+                else
+                {
+                    float p;
+                    if (meter.GetPeakValue(out p) == 0) left = right = p;
+                }
+            }
+            catch { meter = null; }
+        }
+    }
+
+    // ------------------------------------------------------------------ Visualisierung: Wellenform + Pegel
+    class Visualizer : Control
+    {
+        const int BarW = 4, Gap = 2, MeterW = 46;
+        float[] hist = new float[600];
+        int head;                          // Ringpuffer, head = nächste Schreibposition
+        float lvlL, lvlR, peakL, peakR;    // Anzeige 0..1 (dB-skaliert)
+        DateTime peakTimeL, peakTimeR;
+
+        public Visualizer()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.ResizeRedraw | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        // Pegel (linear 0..1) → Anzeige 0..1 über 48 dB Dynamik
+        static float Db(float v)
+        {
+            if (v <= 0.0001f) return 0;
+            float db = 20f * (float)Math.Log10(v);
+            return Math.Max(0, Math.Min(1, (db + 48f) / 48f));
+        }
+
+        public void Push(float left, float right)
+        {
+            float l = Db(left), r = Db(right);
+            // Wellenform mit mehr Kontrast: leise Stellen deutlich niedriger als laute
+            hist[head] = (float)Math.Pow(Math.Max(l, r), 1.6);
+            head = (head + 1) % hist.Length;
+            // Pegelbalken: schnell hoch, langsam runter
+            lvlL = l > lvlL ? l : Math.Max(l, lvlL - 0.035f);
+            lvlR = r > lvlR ? r : Math.Max(r, lvlR - 0.035f);
+            DateTime now = DateTime.Now;
+            if (lvlL >= peakL || (now - peakTimeL).TotalMilliseconds > 1200) { peakL = lvlL; peakTimeL = now; }
+            if (lvlR >= peakR || (now - peakTimeR).TotalMilliseconds > 1200) { peakR = lvlR; peakTimeR = now; }
+            Invalidate();
+        }
+
+        static readonly Color[] Rainbow = {
+            Color.FromArgb(255, 214, 0), Color.FromArgb(255, 140, 0), Color.FromArgb(255, 60, 120),
+            Color.FromArgb(220, 40, 200), Color.FromArgb(140, 60, 255), Color.FromArgb(90, 80, 255), Color.FromArgb(230, 30, 90) };
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            int waveW = Width - MeterW - 16;
+            if (waveW < 20 || Height < 10) return;
+            float mid = Height / 2f;
+            float maxH = Height / 2f - 4;
+
+            // Wellenform: neueste Werte rechts, gespiegelt um die Mittellinie
+            int bars = waveW / (BarW + Gap);
+            // Auto-Skalierung auf den lautesten sichtbaren Wert → Form bleibt bei jeder Lautstärke gut sichtbar
+            float top = 0.25f;
+            for (int i = 0; i < bars; i++) top = Math.Max(top, hist[(head - bars + i + hist.Length * 2) % hist.Length]);
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                for (int i = 0; i < bars; i++)
+                {
+                    int idx = (head - bars + i + hist.Length * 2) % hist.Length;
+                    float v = hist[idx] / top;
+                    float h = Math.Max(1.5f, v * maxH);
+                    path.AddRectangle(new RectangleF(i * (BarW + Gap), mid - h, BarW, h * 2));
+                }
+                using (LinearGradientBrush br = new LinearGradientBrush(new Rectangle(0, 0, waveW, Height), Color.White, Color.White, 0f))
+                {
+                    ColorBlend cb = new ColorBlend(Rainbow.Length);
+                    cb.Colors = Rainbow;
+                    for (int i = 0; i < Rainbow.Length; i++) cb.Positions[i] = (float)i / (Rainbow.Length - 1);
+                    br.InterpolationColors = cb;
+                    g.FillPath(br, path);
+                }
+            }
+
+            // Pegelanzeige L/R mit Spitzenwert-Haltung
+            int x0 = Width - MeterW;
+            DrawMeter(g, x0, lvlL, peakL);
+            DrawMeter(g, x0 + MeterW / 2, lvlR, peakR);
+            using (Brush b = new SolidBrush(Color.FromArgb(150, 150, 165)))
+            using (Font f = new Font("Segoe UI", 7f, FontStyle.Bold))
+            {
+                g.DrawString("L", f, b, x0 + 4, Height - 13);
+                g.DrawString("R", f, b, x0 + MeterW / 2 + 4, Height - 13);
+            }
+        }
+
+        void DrawMeter(Graphics g, int x, float lvl, float peak)
+        {
+            int w = MeterW / 2 - 6, top = 4, bottom = Height - 15, segH = 4, segGap = 2;
+            int segs = Math.Max(1, (bottom - top + segGap) / (segH + segGap));
+            int lit = (int)Math.Round(lvl * segs);
+            int pk = (int)Math.Round(peak * segs) - 1;
+            for (int s = 0; s < segs; s++)
+            {
+                int y = bottom - (s + 1) * (segH + segGap) + segGap;
+                float f = (float)s / segs;
+                Color c = f > 0.85f ? Color.FromArgb(255, 60, 90) : f > 0.65f ? Color.FromArgb(255, 190, 0) : Color.FromArgb(60, 220, 120);
+                if (s >= lit && s != pk) c = Color.FromArgb(45, 45, 58);
+                using (SolidBrush b = new SolidBrush(c)) g.FillRectangle(b, x, y, w, segH);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Detail-Box (aktueller + nächster Titel)
+    class InfoBox : Control
+    {
+        Track current, next;
+        double currentDuration;
+        static readonly Color Box = Color.FromArgb(32, 32, 44), Border = Color.FromArgb(58, 58, 74),
+            Key = Color.FromArgb(140, 140, 158), Val = Color.FromArgb(235, 235, 240), Cap = Color.FromArgb(255, 80, 140);
+        Font fKey = new Font("Segoe UI", 8.5f), fVal = new Font("Segoe UI", 8.5f, FontStyle.Bold), fCap = new Font("Segoe UI", 8f, FontStyle.Bold);
+
+        public InfoBox()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.ResizeRedraw | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+        }
+
+        public void SetTracks(Track cur, Track nxt, double curDuration)
+        {
+            bool changed = cur != current || nxt != next || Math.Abs(curDuration - currentDuration) > 0.5;
+            current = cur; next = nxt; currentDuration = curDuration;
+            if (changed) Invalidate();
+        }
+
+        static string FmtSize(long b) { return b <= 0 ? "–" : (b / 1048576.0).ToString("0.0") + " MB"; }
+
+        static string Len(double s)
+        {
+            if (s <= 0) return "–";
+            int t = (int)Math.Round(s);
+            return string.Format("{0}:{1:00}", t / 60, t % 60);
+        }
+
+        static string Join(params string[] parts)
+        {
+            List<string> l = new List<string>();
+            foreach (string p in parts) if (!string.IsNullOrEmpty(p)) l.Add(p);
+            return l.Count == 0 ? "–" : string.Join(" · ", l.ToArray());
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath p = Rounded(r, 8))
+            using (SolidBrush b = new SolidBrush(Box))
+            using (Pen pen = new Pen(Border))
+            {
+                g.FillPath(b, p);
+                g.DrawPath(pen, p);
+            }
+            g.SmoothingMode = SmoothingMode.None;
+
+            int x = 12, y = 8, keyW = 92, valW = Width - x - keyW - 12, line = 17;
+            if (current == null)
+            {
+                TextRenderer.DrawText(g, "Titel-Details erscheinen hier,\nsobald ein Titel ausgewählt ist.", fKey, new Rectangle(x, y, Width - 24, Height - 16), Key, TextFormatFlags.WordBreak);
+                return;
+            }
+
+            TrackDetails d = current.Details;
+            TextRenderer.DrawText(g, "TITEL-DETAILS", fCap, new Point(x - 3, y), Cap);
+            y += line + 1;
+            Row(g, x, ref y, keyW, valW, line, "Album", d.Album);
+            Row(g, x, ref y, keyW, valW, line, "Jahr / Genre", Join(d.Year, d.Genre));
+            Row(g, x, ref y, keyW, valW, line, "Track", d.TrackNo);
+            Row(g, x, ref y, keyW, valW, line, "Format", d.FormatLine);
+            Row(g, x, ref y, keyW, valW, line, "Länge / Größe", Join(Len(currentDuration > 0 ? currentDuration : d.Duration), FmtSize(d.FileSize)));
+
+            if (next != null && y + line * 3 + 6 <= Height)
+            {
+                y += 5;
+                using (Pen pen = new Pen(Border)) g.DrawLine(pen, x, y - 3, Width - 12, y - 3);
+                TrackDetails n = next.Details;
+                TextRenderer.DrawText(g, "NÄCHSTER TITEL", fCap, new Point(x - 3, y), Cap);
+                y += line + 1;
+                Row(g, x, ref y, keyW, valW, line, "Album", Join(n.Album, n.Year));
+                if (y + line <= Height - 4)
+                    Row(g, x, ref y, keyW, valW, line, "Format", Join(Len(n.Duration), n.Bitrate > 0 ? n.Bitrate + " kbit/s" : null,
+                        n.SampleRate > 0 ? (n.SampleRate / 1000.0).ToString("0.#") + " kHz" : null));
+            }
+        }
+
+        void Row(Graphics g, int x, ref int y, int keyW, int valW, int line, string key, string val)
+        {
+            TextRenderer.DrawText(g, key, fKey, new Rectangle(x, y, keyW, line), Key, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, string.IsNullOrEmpty(val) ? "–" : val, fVal, new Rectangle(x + keyW, y, valW, line), Val,
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            y += line;
+        }
+
+        static GraphicsPath Rounded(Rectangle r, int rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            int d = rad * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
     // ------------------------------------------------------------------ Einstellungen (portabel)
     class Settings
     {
@@ -460,6 +901,9 @@ namespace PartyPlayer
 
         Label lblNowCap, lblNow, lblArtist, lblNextCap, lblNext, lblElapsed, lblRemain, lblFolder;
         SeekBar seek;
+        InfoBox info;
+        Visualizer viz;
+        AudioMeter meter = new AudioMeter();
         Button btnPrev, btnPlay, btnPause, btnStop, btnNext, btnFolder;
         TrackBar volume;
         CheckBox chkRecursive, chkShuffle, chkRepeat;
@@ -475,7 +919,7 @@ namespace PartyPlayer
             Font = new Font("Segoe UI", 9.5f);
             BackColor = Bg2;
             ForeColor = Fg;
-            MinimumSize = new Size(720, 520);
+            MinimumSize = new Size(820, 640);
             KeyPreview = true;
             AllowDrop = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -488,7 +932,7 @@ namespace PartyPlayer
             int w, h;
             if (int.TryParse(settings.Get("Width", ""), out w) && int.TryParse(settings.Get("Height", ""), out h))
                 Size = new Size(Math.Max(w, 720), Math.Max(h, 520));
-            else Size = new Size(960, 720);
+            else Size = new Size(1040, 820);
             StartPosition = FormStartPosition.CenterScreen;
 
             chkRecursive.Checked = settings.GetBool("Recursive", true);
@@ -546,13 +990,20 @@ namespace PartyPlayer
         void BuildUi()
         {
             // Kopfbereich: aktueller + nächster Titel
-            Panel header = new Panel { Dock = DockStyle.Top, Height = 172, BackColor = Bg, Padding = new Padding(18, 12, 18, 6) };
+            Panel header = new Panel { Dock = DockStyle.Top, Height = 196, BackColor = Bg, Padding = new Padding(18, 12, 14, 8) };
+            info = new InfoBox { Dock = DockStyle.Right, Width = 370, BackColor = Bg };
+            Panel infoGap = new Panel { Dock = DockStyle.Right, Width = 16, BackColor = Bg };
             lblNowCap = MkLabel(9f, FontStyle.Bold, Accent, 20); lblNowCap.Text = "JETZT LÄUFT";
             lblNow = MkLabel(22f, FontStyle.Bold, Fg, 46);
             lblArtist = MkLabel(13f, FontStyle.Regular, Dim, 30);
             lblNextCap = MkLabel(9f, FontStyle.Bold, Accent, 26); lblNextCap.TextAlign = ContentAlignment.BottomLeft; lblNextCap.Text = "ALS NÄCHSTES";
             lblNext = MkLabel(12f, FontStyle.Regular, Fg, 26);
-            header.Controls.AddRange(new Control[] { lblNext, lblNextCap, lblArtist, lblNow, lblNowCap });
+            header.Controls.AddRange(new Control[] { lblNext, lblNextCap, lblArtist, lblNow, lblNowCap, infoGap, info });
+
+            // Wellenform + Pegelanzeige
+            Panel vizPanel = new Panel { Dock = DockStyle.Top, Height = 78, BackColor = Bg, Padding = new Padding(18, 2, 14, 6) };
+            viz = new Visualizer { Dock = DockStyle.Fill, BackColor = Bg };
+            vizPanel.Controls.Add(viz);
 
             // Fortschritt
             Panel seekPanel = new Panel { Dock = DockStyle.Top, Height = 34, BackColor = Bg, Padding = new Padding(14, 0, 14, 6) };
@@ -614,6 +1065,7 @@ namespace PartyPlayer
             Controls.Add(opt);
             Controls.Add(ctl);
             Controls.Add(seekPanel);
+            Controls.Add(vizPanel);
             Controls.Add(header);
 
             DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
@@ -968,6 +1420,11 @@ namespace PartyPlayer
                 if (!fading) cur.Volume = master;
             }
 
+            // Wellenform/Pegel: nur während der Wiedergabe echte Werte, sonst ausklingen lassen
+            float pl = 0, pr = 0;
+            if (playing && !paused) meter.Read(out pl, out pr);
+            viz.Push(pl, pr);
+
             // Nächsten Titel vorladen, damit der Start ohne Verzögerung erfolgt
             if (!fading && !other.Started)
             {
@@ -1003,6 +1460,7 @@ namespace PartyPlayer
             SetText(lblNowCap, paused ? "PAUSIERT" : playing ? (fading ? "JETZT LÄUFT  ·  ÜBERBLENDUNG" : "JETZT LÄUFT") : "BEREIT");
             Track nt = NextTrack();
             SetText(lblNext, nt != null ? nt.Display : "– Ende der Playlist –");
+            info.SetTracks(nowT, nt, (playing || paused) ? cur.Duration : 0);
             // aktiven Zustand farbig hervorheben
             Color playBg = playing && !paused ? Accent : Bg, pauseBg = paused ? Accent : Bg;
             if (btnPlay.BackColor != playBg) btnPlay.BackColor = playBg;
