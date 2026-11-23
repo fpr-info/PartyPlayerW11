@@ -1,0 +1,1064 @@
+// PartyPlayer – portabler MP3-Player mit Überblendung
+// Kompiliert mit dem in Windows enthaltenen C#-Compiler (.NET Framework 4.x), siehe build.cmd
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: System.Reflection.AssemblyTitle("PartyPlayer")]
+[assembly: System.Reflection.AssemblyProduct("PartyPlayer")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+
+namespace PartyPlayer
+{
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            if (!Prereq.Check()) return;
+            Application.Run(new MainForm(args.Length > 0 ? args[0] : null));
+        }
+    }
+
+    // ------------------------------------------------------------------ Voraussetzungen
+    static class Prereq
+    {
+        public static bool Check()
+        {
+            // .NET Framework 4.5 oder neuer (Windows 10/11 bringen 4.8 mit)
+            int release = 0;
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full"))
+                    if (k != null) release = Convert.ToInt32(k.GetValue("Release", 0));
+            }
+            catch { }
+            if (release > 0 && release < 378389)
+            {
+                if (MessageBox.Show("PartyPlayer benötigt .NET Framework 4.5 oder neuer (empfohlen 4.8).\n\n" +
+                    "Download-Seite jetzt öffnen?", "PartyPlayer – Voraussetzung fehlt",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Error) == DialogResult.Yes)
+                    TryStart("https://dotnet.microsoft.com/download/dotnet-framework/net48");
+                return false;
+            }
+
+            // Windows Media Player (Wiedergabe-Engine für MP3)
+            string err = null;
+            Type t = Type.GetTypeFromProgID("WMPlayer.OCX");
+            if (t == null) err = "nicht installiert";
+            else
+            {
+                try
+                {
+                    object o = Activator.CreateInstance(t);
+                    Marshal.ReleaseComObject(o);
+                }
+                catch (Exception ex) { err = ex.Message; }
+            }
+            if (err != null)
+            {
+                if (MessageBox.Show("Die Windows-Media-Player-Komponente fehlt (" + err + ").\n\n" +
+                    "PartyPlayer nutzt sie zum Abspielen der MP3-Dateien. In Windows-N/KN-Editionen " +
+                    "oder wenn sie deaktiviert wurde, muss sie nachinstalliert werden:\n" +
+                    "Einstellungen › System › Optionale Features › Feature hinzufügen › " +
+                    "„Windows Media Player (Legacy)“ bzw. „Media Feature Pack“.\n\n" +
+                    "Optionale Features jetzt öffnen?", "PartyPlayer – Voraussetzung fehlt",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Error) == DialogResult.Yes)
+                    TryStart("ms-settings:optionalfeatures");
+                return false;
+            }
+            return true;
+        }
+
+        static void TryStart(string s) { try { Process.Start(s); } catch { } }
+    }
+
+    // ------------------------------------------------------------------ Track + ID3
+    class Track
+    {
+        public string Path, FileName, Title, Artist;
+        public DateTime Modified;
+
+        public string Display
+        {
+            get { return string.IsNullOrEmpty(Artist) ? Title : Artist + " – " + Title; }
+        }
+
+        public static Track FromFile(string path)
+        {
+            Track t = new Track();
+            t.Path = path;
+            t.FileName = System.IO.Path.GetFileName(path);
+            try { t.Modified = File.GetLastWriteTime(path); } catch { }
+            string title = null, artist = null;
+            try { Id3.Read(path, out title, out artist); } catch { }
+            if (string.IsNullOrEmpty(title))
+            {
+                string n = System.IO.Path.GetFileNameWithoutExtension(path);
+                int i = n.IndexOf(" - ");
+                if (i > 0 && string.IsNullOrEmpty(artist)) { artist = n.Substring(0, i).Trim(); title = n.Substring(i + 3).Trim(); }
+                else title = n;
+            }
+            t.Title = title;
+            t.Artist = artist ?? "";
+            return t;
+        }
+    }
+
+    static class Id3
+    {
+        public static void Read(string path, out string title, out string artist)
+        {
+            title = null; artist = null;
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                byte[] h = new byte[10];
+                if (fs.Read(h, 0, 10) == 10 && h[0] == 'I' && h[1] == 'D' && h[2] == '3')
+                {
+                    int ver = h[3];
+                    int flags = h[5];
+                    int size = (h[6] << 21) | (h[7] << 14) | (h[8] << 7) | h[9];
+                    size = Math.Min(size, 4 * 1024 * 1024);
+                    byte[] b = new byte[size];
+                    int read = 0, r;
+                    while (read < size && (r = fs.Read(b, read, size - read)) > 0) read += r;
+                    if ((flags & 0x80) != 0 && ver < 4) b = Unsync(b, read); else if (read < size) Array.Resize(ref b, read);
+                    ParseV2(b, ver, flags, ref title, ref artist);
+                }
+                if ((string.IsNullOrEmpty(title) || string.IsNullOrEmpty(artist)) && fs.Length > 128)
+                {
+                    byte[] t = new byte[128];
+                    fs.Seek(-128, SeekOrigin.End);
+                    if (fs.Read(t, 0, 128) == 128 && t[0] == 'T' && t[1] == 'A' && t[2] == 'G')
+                    {
+                        Encoding enc = Encoding.GetEncoding(1252);
+                        if (string.IsNullOrEmpty(title)) title = Clean(enc.GetString(t, 3, 30));
+                        if (string.IsNullOrEmpty(artist)) artist = Clean(enc.GetString(t, 33, 30));
+                    }
+                }
+            }
+        }
+
+        static byte[] Unsync(byte[] b, int len)
+        {
+            List<byte> o = new List<byte>(len);
+            for (int i = 0; i < len; i++)
+            {
+                o.Add(b[i]);
+                if (b[i] == 0xFF && i + 1 < len && b[i + 1] == 0x00) i++;
+            }
+            return o.ToArray();
+        }
+
+        static void ParseV2(byte[] b, int ver, int flags, ref string title, ref string artist)
+        {
+            int p = 0;
+            if ((flags & 0x40) != 0 && ver >= 3 && b.Length >= 4)
+            {
+                if (ver == 3) p = 4 + ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]);
+                else p = (b[0] << 21) | (b[1] << 14) | (b[2] << 7) | b[3];
+            }
+            int hdr = ver == 2 ? 6 : 10;
+            while (p + hdr <= b.Length)
+            {
+                if (b[p] == 0) break;
+                string id; int fsz; int fflags = 0;
+                if (ver == 2)
+                {
+                    id = Encoding.ASCII.GetString(b, p, 3);
+                    fsz = (b[p + 3] << 16) | (b[p + 4] << 8) | b[p + 5];
+                }
+                else
+                {
+                    id = Encoding.ASCII.GetString(b, p, 4);
+                    if (ver == 4) fsz = (b[p + 4] << 21) | (b[p + 5] << 14) | (b[p + 6] << 7) | b[p + 7];
+                    else fsz = (b[p + 4] << 24) | (b[p + 5] << 16) | (b[p + 6] << 8) | b[p + 7];
+                    fflags = b[p + 9];
+                }
+                int ds = p + hdr;
+                if (fsz <= 0 || ds + fsz > b.Length) break;
+                int dlen = fsz;
+                if (ver == 4 && (fflags & 0x01) != 0) { ds += 4; dlen -= 4; }
+                if (dlen > 0)
+                {
+                    if ((id == "TIT2" || id == "TT2") && string.IsNullOrEmpty(title)) title = Text(b, ds, dlen);
+                    else if ((id == "TPE1" || id == "TP1") && string.IsNullOrEmpty(artist)) artist = Text(b, ds, dlen);
+                }
+                if (!string.IsNullOrEmpty(title) && !string.IsNullOrEmpty(artist)) return;
+                p = p + hdr + fsz;
+            }
+        }
+
+        static string Text(byte[] b, int off, int len)
+        {
+            int enc = b[off];
+            off++; len--;
+            if (len <= 0) return null;
+            string s;
+            switch (enc)
+            {
+                case 1:
+                    if (len >= 2 && b[off] == 0xFE && b[off + 1] == 0xFF) s = Encoding.BigEndianUnicode.GetString(b, off + 2, (len - 2) & ~1);
+                    else if (len >= 2 && b[off] == 0xFF && b[off + 1] == 0xFE) s = Encoding.Unicode.GetString(b, off + 2, (len - 2) & ~1);
+                    else s = Encoding.Unicode.GetString(b, off, len & ~1);
+                    break;
+                case 2: s = Encoding.BigEndianUnicode.GetString(b, off, len & ~1); break;
+                case 3: s = Encoding.UTF8.GetString(b, off, len); break;
+                default: s = Encoding.GetEncoding(1252).GetString(b, off, len); break;
+            }
+            return Clean(s);
+        }
+
+        static string Clean(string s)
+        {
+            if (s == null) return null;
+            int z = s.IndexOf('\0');
+            if (z >= 0) s = s.Substring(0, z);
+            s = s.Trim();
+            return s.Length == 0 ? null : s;
+        }
+    }
+
+    // ------------------------------------------------------------------ Abspiel-Deck (WMP-COM)
+    class Deck
+    {
+        dynamic p;
+        public Track Track;
+        public bool Started, HasPlayed;
+        public DateTime StartRequested;
+
+        public Deck()
+        {
+            p = Activator.CreateInstance(Type.GetTypeFromProgID("WMPlayer.OCX"));
+            p.uiMode = "invisible";
+            p.settings.autoStart = false;
+            p.settings.volume = 0;
+        }
+
+        public void Load(Track t)
+        {
+            Track = t; Started = false; HasPlayed = false;
+            try { p.controls.stop(); } catch { }
+            p.URL = t.Path;
+        }
+
+        public void Play() { p.controls.play(); Started = true; StartRequested = DateTime.Now; }
+        public void Pause() { try { p.controls.pause(); } catch { } }
+
+        public void Stop()
+        {
+            try { p.controls.stop(); } catch { }
+            Started = false; HasPlayed = false;
+        }
+
+        public void Unload()
+        {
+            Stop();
+            try { p.close(); } catch { }
+            Track = null;
+        }
+
+        public int State
+        {
+            get
+            {
+                try
+                {
+                    int s = (int)p.playState;
+                    if (s == 3) HasPlayed = true;
+                    return s;
+                }
+                catch { return 0; }
+            }
+        }
+
+        public double Position
+        {
+            get { try { return (double)p.controls.currentPosition; } catch { return 0; } }
+            set { try { p.controls.currentPosition = value; } catch { } }
+        }
+
+        public double Duration
+        {
+            get
+            {
+                try
+                {
+                    dynamic m = p.currentMedia;
+                    if (m == null) return 0;
+                    return (double)m.duration;
+                }
+                catch { return 0; }
+            }
+        }
+
+        int lastVol = -1;
+        public int Volume
+        {
+            set
+            {
+                int v = Math.Max(0, Math.Min(100, value));
+                if (v == lastVol) return;
+                lastVol = v;
+                try { p.settings.volume = v; } catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            try { p.controls.stop(); p.close(); Marshal.FinalReleaseComObject(p); } catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ Fortschrittsbalken
+    class SeekBar : Control
+    {
+        public double Maximum, Value;
+        bool drag; double dragVal;
+        public Action<double> SeekRequested;
+        public Color BarColor = Color.FromArgb(60, 60, 75), FillColor = Color.FromArgb(255, 80, 140);
+
+        public SeekBar()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.ResizeRedraw | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+            Cursor = Cursors.Hand;
+            Height = 20;
+        }
+
+        public bool Dragging { get { return drag; } }
+
+        double ValFromX(int x)
+        {
+            if (Maximum <= 0) return 0;
+            double f = (double)(x - 6) / Math.Max(1, Width - 12);
+            return Math.Max(0, Math.Min(1, f)) * Maximum;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e) { if (Maximum > 0) { drag = true; dragVal = ValFromX(e.X); Invalidate(); } }
+        protected override void OnMouseMove(MouseEventArgs e) { if (drag) { dragVal = ValFromX(e.X); Invalidate(); } }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (!drag) return;
+            drag = false;
+            if (SeekRequested != null) SeekRequested(dragVal);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : BackColor);
+            int y = Height / 2 - 3, w = Width - 12;
+            using (SolidBrush b = new SolidBrush(BarColor)) g.FillRectangle(b, 6, y, w, 6);
+            double v = drag ? dragVal : Value;
+            float f = Maximum > 0 ? (float)Math.Max(0, Math.Min(1, v / Maximum)) : 0;
+            using (SolidBrush b = new SolidBrush(FillColor))
+            {
+                g.FillRectangle(b, 6, y, w * f, 6);
+                if (Maximum > 0) g.FillEllipse(b, 6 + w * f - 7, Height / 2 - 7, 14, 14);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Einstellungen (portabel)
+    class Settings
+    {
+        public Dictionary<string, string> V = new Dictionary<string, string>();
+        string file;
+
+        public Settings()
+        {
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            file = Path.Combine(dir, "PartyPlayer.ini");
+            if (!File.Exists(file) && !CanWrite(dir))
+            {
+                string ad = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PartyPlayer");
+                try { Directory.CreateDirectory(ad); } catch { }
+                file = Path.Combine(ad, "PartyPlayer.ini");
+            }
+            try
+            {
+                if (File.Exists(file))
+                    foreach (string l in File.ReadAllLines(file, Encoding.UTF8))
+                    {
+                        int i = l.IndexOf('=');
+                        if (i > 0) V[l.Substring(0, i).Trim()] = l.Substring(i + 1).Trim();
+                    }
+            }
+            catch { }
+        }
+
+        static bool CanWrite(string dir)
+        {
+            try
+            {
+                string t = Path.Combine(dir, ".pp_write_test");
+                File.WriteAllText(t, "x"); File.Delete(t);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public string Get(string k, string d) { string v; return V.TryGetValue(k, out v) ? v : d; }
+        public bool GetBool(string k, bool d) { string v = Get(k, null); return v == null ? d : v == "1"; }
+        public decimal GetDec(string k, decimal d)
+        {
+            decimal r;
+            return decimal.TryParse(Get(k, null), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out r) ? r : d;
+        }
+        public void Set(string k, object v)
+        {
+            if (v is bool) V[k] = (bool)v ? "1" : "0";
+            else V[k] = Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        public void Save()
+        {
+            try { File.WriteAllLines(file, V.Select(kv => kv.Key + "=" + kv.Value).ToArray(), Encoding.UTF8); } catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ Hauptfenster
+    class MainForm : Form
+    {
+        [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int StrCmpLogicalW(string a, string b);
+        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+
+        static readonly Color Bg = Color.FromArgb(24, 24, 32), Bg2 = Color.FromArgb(34, 34, 44),
+            Fg = Color.FromArgb(235, 235, 240), Dim = Color.FromArgb(150, 150, 165), Accent = Color.FromArgb(255, 80, 140);
+
+        Settings settings = new Settings();
+        List<Track> library = new List<Track>();
+        List<Track> queue = new List<Track>();
+        int pos = -1;
+        string folder;
+        int scanId;
+        Random rnd = new Random();
+
+        Deck cur, other;
+        bool playing, paused, fading;
+        double fadeLen, fadeElapsed;
+        Stopwatch clock = Stopwatch.StartNew();
+        double lastTick;
+
+        Label lblNowCap, lblNow, lblArtist, lblNextCap, lblNext, lblElapsed, lblRemain, lblFolder;
+        SeekBar seek;
+        Button btnPrev, btnPlay, btnStop, btnNext, btnFolder;
+        TrackBar volume;
+        CheckBox chkRecursive, chkShuffle, chkRepeat;
+        ComboBox cmbOrder;
+        NumericUpDown numFade;
+        ListView list;
+        ToolStripStatusLabel status;
+        System.Windows.Forms.Timer timer;
+
+        public MainForm(string startFolder)
+        {
+            Text = "PartyPlayer";
+            Font = new Font("Segoe UI", 9.5f);
+            BackColor = Bg2;
+            ForeColor = Fg;
+            MinimumSize = new Size(720, 520);
+            KeyPreview = true;
+            AllowDrop = true;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            cur = new Deck();
+            other = new Deck();
+
+            BuildUi();
+
+            int w, h;
+            if (int.TryParse(settings.Get("Width", ""), out w) && int.TryParse(settings.Get("Height", ""), out h))
+                Size = new Size(Math.Max(w, 720), Math.Max(h, 520));
+            else Size = new Size(960, 720);
+            StartPosition = FormStartPosition.CenterScreen;
+
+            chkRecursive.Checked = settings.GetBool("Recursive", true);
+            chkShuffle.Checked = settings.GetBool("Shuffle", false);
+            chkRepeat.Checked = settings.GetBool("Repeat", true);
+            int ord; int.TryParse(settings.Get("Order", "0"), out ord);
+            cmbOrder.SelectedIndex = Math.Max(0, Math.Min(cmbOrder.Items.Count - 1, ord));
+            numFade.Value = Math.Max(numFade.Minimum, Math.Min(numFade.Maximum, settings.GetDec("Crossfade", 6)));
+            volume.Value = (int)Math.Max(0, Math.Min(100, settings.GetDec("Volume", 80)));
+
+            chkRecursive.CheckedChanged += delegate { if (folder != null) LoadFolder(folder); };
+            chkShuffle.CheckedChanged += delegate { RebuildQueue(); };
+            cmbOrder.SelectedIndexChanged += delegate { if (!chkShuffle.Checked) RebuildQueue(); };
+            chkRepeat.CheckedChanged += delegate { UpdateUi(); };
+
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = 40;
+            timer.Tick += delegate { Tick(); };
+            timer.Start();
+
+            string f = startFolder ?? settings.Get("Folder", null);
+            if (!string.IsNullOrEmpty(f) && Directory.Exists(f)) LoadFolder(f);
+            UpdateUi();
+        }
+
+        // ---------------- UI-Aufbau
+        Label MkLabel(float size, FontStyle st, Color c, int height)
+        {
+            Label l = new Label();
+            l.Font = new Font("Segoe UI", size, st);
+            l.ForeColor = c;
+            l.AutoEllipsis = true;
+            l.Dock = DockStyle.Top;
+            l.Height = height;
+            l.UseMnemonic = false;
+            return l;
+        }
+
+        Button MkButton(string text, string tip, EventHandler click)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Font = new Font("Segoe UI Symbol", 15f);
+            b.Size = new Size(58, 46);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderColor = Color.FromArgb(70, 70, 85);
+            b.BackColor = Bg;
+            b.ForeColor = Fg;
+            b.Margin = new Padding(0, 0, 6, 0);
+            b.Click += click;
+            new ToolTip().SetToolTip(b, tip);
+            return b;
+        }
+
+        void BuildUi()
+        {
+            // Kopfbereich: aktueller + nächster Titel
+            Panel header = new Panel { Dock = DockStyle.Top, Height = 172, BackColor = Bg, Padding = new Padding(18, 12, 18, 6) };
+            lblNowCap = MkLabel(9f, FontStyle.Bold, Accent, 20); lblNowCap.Text = "JETZT LÄUFT";
+            lblNow = MkLabel(22f, FontStyle.Bold, Fg, 46);
+            lblArtist = MkLabel(13f, FontStyle.Regular, Dim, 30);
+            lblNextCap = MkLabel(9f, FontStyle.Bold, Accent, 26); lblNextCap.TextAlign = ContentAlignment.BottomLeft; lblNextCap.Text = "ALS NÄCHSTES";
+            lblNext = MkLabel(12f, FontStyle.Regular, Fg, 26);
+            header.Controls.AddRange(new Control[] { lblNext, lblNextCap, lblArtist, lblNow, lblNowCap });
+
+            // Fortschritt
+            Panel seekPanel = new Panel { Dock = DockStyle.Top, Height = 34, BackColor = Bg, Padding = new Padding(14, 0, 14, 6) };
+            lblElapsed = new Label { Dock = DockStyle.Left, Width = 58, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Dim, Text = "0:00" };
+            lblRemain = new Label { Dock = DockStyle.Right, Width = 62, TextAlign = ContentAlignment.MiddleRight, ForeColor = Dim, Text = "-0:00" };
+            seek = new SeekBar { Dock = DockStyle.Fill, BackColor = Bg };
+            seek.SeekRequested = SeekTo;
+            seekPanel.Controls.AddRange(new Control[] { seek, lblRemain, lblElapsed });
+
+            // Bedienelemente
+            FlowLayoutPanel ctl = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 62, BackColor = Bg2, Padding = new Padding(16, 8, 16, 6), WrapContents = false };
+            btnPrev = MkButton("⏮", "Vorheriger Titel (Medientaste)", delegate { Prev(); });
+            btnPlay = MkButton("▶", "Abspielen / Pause (Leertaste)", delegate { PlayPause(); });
+            btnStop = MkButton("⏹", "Stopp", delegate { StopAll(); });
+            btnNext = MkButton("⏭", "Nächster Titel – mit Überblendung", delegate { Next(); });
+            Label lv = new Label { Text = "🔊", Font = new Font("Segoe UI Symbol", 13f), AutoSize = true, Margin = new Padding(18, 10, 0, 0) };
+            volume = new TrackBar { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None, Width = 170, Margin = new Padding(0, 8, 0, 0), BackColor = Bg2 };
+            volume.ValueChanged += delegate { if (!fading) cur.Volume = volume.Value; };
+            ctl.Controls.AddRange(new Control[] { btnPrev, btnPlay, btnStop, btnNext, lv, volume });
+
+            // Optionen
+            FlowLayoutPanel opt = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, BackColor = Bg2, Padding = new Padding(14, 2, 14, 8) };
+            btnFolder = new Button { Text = "📂 Ordner wählen…", AutoSize = true, FlatStyle = FlatStyle.Flat, BackColor = Bg, ForeColor = Fg, Margin = new Padding(3, 3, 12, 3) };
+            btnFolder.FlatAppearance.BorderColor = Color.FromArgb(70, 70, 85);
+            btnFolder.Click += delegate { ChooseFolder(); };
+            chkRecursive = new CheckBox { Text = "Unterordner einbeziehen", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
+            Label lo = new Label { Text = "Reihenfolge:", AutoSize = true, Margin = new Padding(3, 8, 0, 3) };
+            cmbOrder = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200, Margin = new Padding(3, 4, 12, 3) };
+            cmbOrder.Items.AddRange(new object[] { "Dateiname", "Ordner + Dateiname", "Titel", "Interpret, dann Titel", "Datum (älteste zuerst)", "Datum (neueste zuerst)" });
+            chkShuffle = new CheckBox { Text = "Zufall (Shuffle)", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
+            chkRepeat = new CheckBox { Text = "Endlos wiederholen", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
+            Label lf = new Label { Text = "Überblendung (Sek.):", AutoSize = true, Margin = new Padding(3, 8, 0, 3) };
+            numFade = new NumericUpDown { Minimum = 0, Maximum = 30, DecimalPlaces = 1, Increment = 0.5m, Width = 60, Margin = new Padding(3, 5, 3, 3) };
+            opt.Controls.AddRange(new Control[] { btnFolder, chkRecursive, lo, cmbOrder, chkShuffle, chkRepeat, lf, numFade });
+
+            // Playlist
+            list = new ListView
+            {
+                Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, VirtualMode = true,
+                HideSelection = false, MultiSelect = false, BackColor = Color.FromArgb(28, 28, 36), ForeColor = Fg,
+                BorderStyle = BorderStyle.None, HeaderStyle = ColumnHeaderStyle.Nonclickable
+            };
+            list.Columns.Add("#", 50, HorizontalAlignment.Right);
+            list.Columns.Add("Titel", 300);
+            list.Columns.Add("Interpret", 200);
+            list.Columns.Add("Datei", 340);
+            list.RetrieveVirtualItem += List_RetrieveVirtualItem;
+            list.DoubleClick += delegate { if (list.SelectedIndices.Count > 0) PlayIndex(list.SelectedIndices[0], true); };
+            list.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter && list.SelectedIndices.Count > 0) { PlayIndex(list.SelectedIndices[0], true); e.Handled = true; } };
+
+            StatusStrip ss = new StatusStrip { BackColor = Bg, ForeColor = Dim, SizingGrip = true };
+            status = new ToolStripStatusLabel { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+            ss.Items.Add(status);
+            lblFolder = new Label(); // Platzhalter (Pfad steht in der Statuszeile)
+
+            Controls.Add(list);
+            Controls.Add(ss);
+            Controls.Add(opt);
+            Controls.Add(ctl);
+            Controls.Add(seekPanel);
+            Controls.Add(header);
+
+            DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+            DragDrop += (s, e) =>
+            {
+                string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files == null || files.Length == 0) return;
+                string p = Directory.Exists(files[0]) ? files[0] : Path.GetDirectoryName(files[0]);
+                LoadFolder(p);
+            };
+        }
+
+        void List_RetrieveVirtualItem(object sender, RetrieveVirtualItemEventArgs e)
+        {
+            Track t = e.ItemIndex < queue.Count ? queue[e.ItemIndex] : null;
+            ListViewItem it = new ListViewItem((e.ItemIndex + 1).ToString());
+            if (t != null)
+            {
+                it.SubItems.Add(t.Title);
+                it.SubItems.Add(t.Artist);
+                string rel = t.Path;
+                if (folder != null && rel.StartsWith(folder, StringComparison.OrdinalIgnoreCase)) rel = rel.Substring(folder.Length).TrimStart('\\');
+                it.SubItems.Add(rel);
+                if (e.ItemIndex == pos && (playing || paused))
+                {
+                    it.ForeColor = Accent;
+                    it.Font = new Font(list.Font, FontStyle.Bold);
+                }
+                else if (e.ItemIndex == NextIndex(pos)) it.ForeColor = Color.FromArgb(150, 200, 255);
+            }
+            e.Item = it;
+        }
+
+        // ---------------- Ordner laden
+        void ChooseFolder()
+        {
+            using (FolderBrowserDialog d = new FolderBrowserDialog())
+            {
+                d.Description = "Ordner mit MP3-Dateien wählen";
+                if (folder != null && Directory.Exists(folder)) d.SelectedPath = folder;
+                if (d.ShowDialog(this) == DialogResult.OK) LoadFolder(d.SelectedPath);
+            }
+        }
+
+        void LoadFolder(string path)
+        {
+            folder = path.TrimEnd('\\');
+            if (folder.EndsWith(":")) folder += "\\";
+            int id = ++scanId;
+            bool rec = chkRecursive.Checked;
+            status.Text = "Lese Ordner … " + folder;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<string> files = new List<string>();
+                CollectFiles(folder, rec, files, id);
+                List<Track> tracks = new List<Track>(files.Count);
+                for (int i = 0; i < files.Count; i++)
+                {
+                    if (id != scanId) return;
+                    tracks.Add(Track.FromFile(files[i]));
+                    if (i % 50 == 0)
+                    {
+                        int n = i;
+                        try { BeginInvoke((Action)delegate { if (id == scanId) status.Text = "Lese Tags … " + n + " / " + files.Count; }); } catch { }
+                    }
+                }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        if (id != scanId) return;
+                        library = tracks;
+                        RebuildQueue();
+                    });
+                }
+                catch { }
+            });
+        }
+
+        void CollectFiles(string dir, bool rec, List<string> files, int id)
+        {
+            if (id != scanId) return;
+            try
+            {
+                foreach (string f in Directory.EnumerateFiles(dir, "*.mp3"))
+                    if (string.Equals(Path.GetExtension(f), ".mp3", StringComparison.OrdinalIgnoreCase)) files.Add(f);
+            }
+            catch { }
+            if (!rec) return;
+            try
+            {
+                foreach (string d in Directory.EnumerateDirectories(dir))
+                {
+                    try { if ((new DirectoryInfo(d).Attributes & FileAttributes.ReparsePoint) != 0) continue; } catch { continue; }
+                    CollectFiles(d, true, files, id);
+                }
+            }
+            catch { }
+        }
+
+        void RebuildQueue()
+        {
+            Track current = (playing || paused) ? cur.Track : (pos >= 0 && pos < queue.Count ? queue[pos] : null);
+            List<Track> l = new List<Track>(library);
+            if (chkShuffle.Checked)
+            {
+                Shuffle(l, 0, l.Count);
+                if (current != null)
+                {
+                    int i = l.IndexOf(current);
+                    if (i > 0) { l.RemoveAt(i); l.Insert(0, current); }
+                }
+            }
+            else
+            {
+                Comparison<Track> cmp;
+                switch (cmbOrder.SelectedIndex)
+                {
+                    case 1: cmp = (a, b) => StrCmpLogicalW(a.Path, b.Path); break;
+                    case 2: cmp = (a, b) => StrCmpLogicalW(a.Title, b.Title); break;
+                    case 3: cmp = (a, b) => { int c = StrCmpLogicalW(a.Artist, b.Artist); return c != 0 ? c : StrCmpLogicalW(a.Title, b.Title); }; break;
+                    case 4: cmp = (a, b) => a.Modified.CompareTo(b.Modified); break;
+                    case 5: cmp = (a, b) => b.Modified.CompareTo(a.Modified); break;
+                    default: cmp = (a, b) => { int c = StrCmpLogicalW(a.FileName, b.FileName); return c != 0 ? c : StrCmpLogicalW(a.Path, b.Path); }; break;
+                }
+                l.Sort(cmp);
+            }
+            queue = l;
+            pos = current != null ? queue.IndexOf(current) : (queue.Count > 0 ? 0 : -1);
+            if (!(playing || paused) && pos < 0 && queue.Count > 0) pos = 0;
+            list.VirtualListSize = queue.Count;
+            list.Invalidate();
+            UpdateUi();
+        }
+
+        void Shuffle(List<Track> l, int start, int count)
+        {
+            for (int i = start + count - 1; i > start; i--)
+            {
+                int j = start + rnd.Next(i - start + 1);
+                Track t = l[i]; l[i] = l[j]; l[j] = t;
+            }
+        }
+
+        int NextIndex(int from)
+        {
+            if (queue.Count == 0) return -1;
+            if (from + 1 < queue.Count) return from + 1;
+            return chkRepeat.Checked ? 0 : -1;
+        }
+
+        Track NextTrack()
+        {
+            int i = NextIndex(pos);
+            return i >= 0 ? queue[i] : null;
+        }
+
+        // Wird aufgerufen, sobald ein neuer Titel "aktuell" wird
+        void OnCurrentChanged()
+        {
+            // Shuffle + Endlos: beim letzten Titel die übrigen neu mischen,
+            // damit die nächste Runde eine neue Reihenfolge hat.
+            if (chkShuffle.Checked && chkRepeat.Checked && pos == queue.Count - 1 && queue.Count > 2)
+            {
+                Shuffle(queue, 0, queue.Count - 1);
+            }
+            list.Invalidate();
+            if (pos >= 0 && pos < queue.Count) { try { list.EnsureVisible(pos); } catch { } }
+            UpdateUi();
+        }
+
+        // ---------------- Wiedergabe-Steuerung
+        double CrossfadeSeconds { get { return (double)numFade.Value; } }
+
+        void PlayIndex(int index, bool allowFade)
+        {
+            if (index < 0 || index >= queue.Count) return;
+            if (allowFade && playing && !paused)
+            {
+                StartTransition(index, Math.Min(CrossfadeSeconds, 2.0));
+                return;
+            }
+            HardPlay(index);
+        }
+
+        void HardPlay(int index)
+        {
+            cur.Stop(); other.Stop();
+            fading = false;
+            pos = index;
+            cur.Load(queue[index]);
+            cur.Volume = volume.Value;
+            cur.Play();
+            playing = true; paused = false;
+            OnCurrentChanged();
+        }
+
+        void StartTransition(int index, double len)
+        {
+            if (index < 0 || index >= queue.Count) return;
+            if (fading) FinishFade();
+            Track t = queue[index];
+            Deck inc = other;
+            if (inc.Track != t || inc.Started) inc.Load(t);
+            bool doFade = len > 0.05;
+            inc.Volume = doFade ? 0 : volume.Value;
+            inc.Play();
+            Deck old = cur;
+            cur = inc;
+            other = old;
+            pos = index;
+            fadeLen = len;
+            fadeElapsed = 0;
+            fading = doFade;
+            if (!doFade) old.Stop();
+            playing = true; paused = false;
+            OnCurrentChanged();
+        }
+
+        void FinishFade()
+        {
+            if (!fading) return;
+            other.Stop();
+            fading = false;
+            cur.Volume = volume.Value;
+        }
+
+        void PlayPause()
+        {
+            if (!playing)
+            {
+                if (queue.Count == 0) { ChooseFolder(); return; }
+                HardPlay(pos >= 0 && pos < queue.Count ? pos : 0);
+            }
+            else if (paused)
+            {
+                cur.Play();
+                if (fading) other.Play();
+                paused = false;
+            }
+            else
+            {
+                cur.Pause();
+                if (fading) other.Pause();
+                paused = true;
+            }
+            UpdateUi();
+        }
+
+        void StopAll()
+        {
+            cur.Stop(); other.Stop();
+            fading = false; playing = false; paused = false;
+            list.Invalidate();
+            UpdateUi();
+        }
+
+        void Next()
+        {
+            int ni = NextIndex(pos);
+            if (ni < 0) ni = queue.Count > 0 ? 0 : -1;
+            if (ni < 0) return;
+            if (playing && !paused) StartTransition(ni, Math.Min(CrossfadeSeconds, 2.0));
+            else if (paused) HardPlay(ni);
+            else { pos = ni; list.Invalidate(); UpdateUi(); }
+        }
+
+        void Prev()
+        {
+            if (playing && cur.Position > 4)
+            {
+                FinishFade();
+                cur.Position = 0;
+                return;
+            }
+            if (queue.Count == 0) return;
+            int pi = pos - 1;
+            if (pi < 0) pi = chkRepeat.Checked ? queue.Count - 1 : 0;
+            if (playing && !paused) StartTransition(pi, Math.Min(CrossfadeSeconds, 2.0));
+            else if (paused) HardPlay(pi);
+            else { pos = pi; list.Invalidate(); UpdateUi(); }
+        }
+
+        void SeekTo(double sec)
+        {
+            if (!playing) return;
+            FinishFade();
+            cur.Position = sec;
+        }
+
+        // ---------------- Takt: Überblendung, Titelwechsel, Anzeige
+        void Tick()
+        {
+            double now = clock.Elapsed.TotalSeconds;
+            double dt = now - lastTick;
+            lastTick = now;
+
+            if (playing && !paused)
+            {
+                int master = volume.Value;
+                if (fading)
+                {
+                    fadeElapsed += dt;
+                    double t = Math.Min(1, fadeElapsed / fadeLen);
+                    // Equal-Power-Kurve: keine Lautstärkedelle in der Mitte
+                    cur.Volume = (int)Math.Round(master * Math.Sin(t * Math.PI / 2));
+                    other.Volume = (int)Math.Round(master * Math.Cos(t * Math.PI / 2));
+                    int os = other.State;
+                    if (t >= 1 || (other.HasPlayed && (os == 1 || os == 8 || os == 10))) FinishFade();
+                }
+
+                int st = cur.State;
+                double dur = cur.Duration;
+                double p = cur.Position;
+                int ni = NextIndex(pos);
+
+                if (!fading && cur.HasPlayed && dur > 0 && st == 3 && ni >= 0)
+                {
+                    double len = Math.Min(CrossfadeSeconds, dur / 2);
+                    double trigger = Math.Max(len, 0.12);
+                    if (dur - p <= trigger) StartTransition(ni, len);
+                }
+                else if (!fading)
+                {
+                    bool ended = cur.HasPlayed && (st == 1 || st == 8 || st == 10);
+                    bool failed = !cur.HasPlayed && cur.Started && (DateTime.Now - cur.StartRequested).TotalSeconds > 6;
+                    if (failed) status.Text = "Datei konnte nicht abgespielt werden: " + (cur.Track != null ? cur.Track.FileName : "");
+                    if (ended || failed)
+                    {
+                        if (ni >= 0 && !(failed && queue.Count == 1)) StartTransition(ni, 0);
+                        else StopAll();
+                    }
+                }
+                if (!fading) cur.Volume = master;
+            }
+
+            // Nächsten Titel vorladen, damit der Start ohne Verzögerung erfolgt
+            if (!fading && !other.Started)
+            {
+                Track nt = (playing || paused) ? NextTrack() : null;
+                if (nt != null && other.Track != nt) other.Load(nt);
+            }
+
+            UpdateUi();
+        }
+
+        static string Fmt(double s)
+        {
+            if (s < 0 || double.IsNaN(s)) s = 0;
+            int t = (int)s;
+            return t >= 3600 ? string.Format("{0}:{1:00}:{2:00}", t / 3600, (t / 60) % 60, t % 60) : string.Format("{0}:{1:00}", t / 60, t % 60);
+        }
+
+        static void SetText(Control c, string s) { if (c.Text != s) c.Text = s; }
+
+        void UpdateUi()
+        {
+            Track nowT = (playing || paused) ? cur.Track : (pos >= 0 && pos < queue.Count ? queue[pos] : null);
+            if (nowT != null)
+            {
+                SetText(lblNow, nowT.Title);
+                SetText(lblArtist, string.IsNullOrEmpty(nowT.Artist) ? " " : nowT.Artist);
+            }
+            else
+            {
+                SetText(lblNow, library.Count == 0 ? "Kein Ordner geladen" : "–");
+                SetText(lblArtist, library.Count == 0 ? "Ordner wählen oder per Drag & Drop hineinziehen" : " ");
+            }
+            SetText(lblNowCap, paused ? "PAUSIERT" : playing ? (fading ? "JETZT LÄUFT  ·  ÜBERBLENDUNG" : "JETZT LÄUFT") : "BEREIT");
+            Track nt = NextTrack();
+            SetText(lblNext, nt != null ? nt.Display : "– Ende der Playlist –");
+            SetText(btnPlay, playing && !paused ? "⏸" : "▶");
+
+            string title = nowT != null && (playing || paused) ? nowT.Display + " – PartyPlayer" : "PartyPlayer";
+            if (Text != title) Text = title;
+
+            if (playing || paused)
+            {
+                double d = cur.Duration, p = cur.Position;
+                if (!seek.Dragging) { seek.Maximum = d; seek.Value = p; seek.Invalidate(); }
+                SetText(lblElapsed, Fmt(seek.Dragging ? p : p));
+                SetText(lblRemain, "-" + Fmt(d - p));
+            }
+            else
+            {
+                if (seek.Maximum != 0 || seek.Value != 0) { seek.Maximum = 0; seek.Value = 0; seek.Invalidate(); }
+                SetText(lblElapsed, "0:00");
+                SetText(lblRemain, "-0:00");
+            }
+
+            if (scanId > 0 && status.Text.StartsWith("Lese")) return;
+            string s = library.Count + " Titel";
+            if (folder != null) s += "  ·  " + folder + (chkRecursive.Checked ? "  (inkl. Unterordner)" : "");
+            if (status.Text != s && !status.Text.StartsWith("Datei konnte")) status.Text = s;
+        }
+
+        // ---------------- Tastatur / Medientasten
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            bool inInput = ActiveControl is NumericUpDown || ActiveControl is ComboBox || ActiveControl is TrackBar;
+            if (e.KeyCode == Keys.Space && !inInput) { PlayPause(); e.Handled = true; e.SuppressKeyPress = true; }
+            else if (e.KeyCode == Keys.MediaPlayPause) { PlayPause(); e.Handled = true; }
+            else if (e.KeyCode == Keys.MediaNextTrack || (e.Control && e.KeyCode == Keys.Right)) { Next(); e.Handled = true; }
+            else if (e.KeyCode == Keys.MediaPreviousTrack || (e.Control && e.KeyCode == Keys.Left)) { Prev(); e.Handled = true; }
+            else if (e.KeyCode == Keys.MediaStop) { StopAll(); e.Handled = true; }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // Globale Medientasten (funktionieren auch, wenn das Fenster nicht im Vordergrund ist)
+            RegisterHotKey(Handle, 1, 0, 0xB3); // Play/Pause
+            RegisterHotKey(Handle, 2, 0, 0xB0); // Next
+            RegisterHotKey(Handle, 3, 0, 0xB1); // Prev
+            RegisterHotKey(Handle, 4, 0, 0xB2); // Stop
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0312)
+            {
+                switch (m.WParam.ToInt32())
+                {
+                    case 1: PlayPause(); break;
+                    case 2: Next(); break;
+                    case 3: Prev(); break;
+                    case 4: StopAll(); break;
+                }
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            timer.Stop();
+            for (int i = 1; i <= 4; i++) UnregisterHotKey(Handle, i);
+            if (folder != null) settings.Set("Folder", folder);
+            settings.Set("Recursive", chkRecursive.Checked);
+            settings.Set("Shuffle", chkShuffle.Checked);
+            settings.Set("Repeat", chkRepeat.Checked);
+            settings.Set("Order", cmbOrder.SelectedIndex);
+            settings.Set("Crossfade", numFade.Value);
+            settings.Set("Volume", volume.Value);
+            if (WindowState == FormWindowState.Normal) { settings.Set("Width", Width); settings.Set("Height", Height); }
+            settings.Save();
+            cur.Dispose(); other.Dispose();
+            base.OnFormClosing(e);
+        }
+    }
+}

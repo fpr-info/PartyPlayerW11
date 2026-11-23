@@ -1,0 +1,40 @@
+# PartyPlayer
+
+Ein portabler MP3-Player für Windows, der alle MP3-Dateien eines Ordners **ohne Pause, mit einstellbarer Überblendung** abspielt – ideal für Partys.
+
+Eine einzelne `PartyPlayer.exe` (~45 KB): keine Installation, keine zusätzlichen DLLs. Einfach starten, z. B. vom USB-Stick.
+
+## Funktionen
+
+- Spielt alle `.mp3` eines Ordners, optional **inkl. Unterordner**
+- Reihenfolge: Dateiname, Ordner + Dateiname, Titel, Interpret, Datum – oder **Shuffle**
+- **Überblendung** (Crossfade) zwischen den Titeln, 0–30 Sekunden einstellbar (Equal-Power-Kurve, keine Lautstärkedelle)
+- Anzeige von **aktuellem und nächstem Titel** (aus ID3-Tags, sonst aus dem Dateinamen `Interpret - Titel.mp3`)
+- Play/Pause, Stopp, Vor/Zurück, Fortschrittsbalken zum Spulen, Lautstärke, Endlos-Wiederholung
+- Doppelklick auf einen Titel in der Playlist startet ihn (mit kurzer Überblendung)
+- Globale **Medientasten** der Tastatur, Leertaste = Play/Pause, Strg+←/→ = Zurück/Vor
+- Ordner per Drag & Drop ins Fenster ziehen oder als Parameter übergeben: `PartyPlayer.exe "D:\Musik"`
+- Einstellungen werden portabel in `PartyPlayer.ini` neben der EXE gespeichert (falls dort nicht schreibbar: `%APPDATA%\PartyPlayer`)
+
+## Voraussetzungen
+
+Bei Windows 10 und 11 normalerweise vorhanden:
+
+- **.NET Framework 4.5+** (Windows 10/11 bringen 4.8 mit)
+- **Windows Media Player (Legacy)** als Wiedergabe-Engine
+
+Fehlt eine Komponente, meldet PartyPlayer das beim Start und bietet an, die passende Seite zu öffnen. Das betrifft vor allem die Windows-N-Editionen: Dort unter *Einstellungen › System › Optionale Features* den „Windows Media Player (Legacy)“ bzw. das „Media Feature Pack“ hinzufügen.
+
+## Download
+
+Die fertige `PartyPlayer.exe` liegt unter [Releases](../../releases).
+
+## Selbst bauen
+
+Es wird kein SDK und kein Visual Studio gebraucht, der C#-Compiler ist in Windows enthalten:
+
+```
+build.cmd
+```
+
+Die EXE landet in `dist\PartyPlayer.exe`.
