@@ -24,8 +24,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.0.0")]
 
 namespace PartyPlayer
 {
@@ -99,7 +99,45 @@ namespace PartyPlayer
     {
         public string Path, FileName, Title, Artist;
         public DateTime Modified;
+        public double Duration;      // Sekunden, beim Einlesen aus dem MPEG-Header bestimmt
         TrackDetails details;
+
+        static readonly string[] FolderImages = { "cover.jpg", "folder.jpg", "front.jpg", "cover.png", "folder.png", "front.png", "albumart.jpg" };
+
+        // Cover: zuerst eingebettet im MP3, sonst cover.jpg/folder.jpg im selben Ordner. Verkleinert auf max. 320 px.
+        public Image LoadCover()
+        {
+            byte[] data = null;
+            try { data = Id3.ReadCover(Path); } catch { }
+            Image img = null;
+            if (data != null)
+                try { using (MemoryStream ms = new MemoryStream(data)) using (Image src = Image.FromStream(ms)) img = Scale(src); } catch { img = null; }
+            if (img == null)
+            {
+                string dir = System.IO.Path.GetDirectoryName(Path);
+                foreach (string n in FolderImages)
+                {
+                    string f = System.IO.Path.Combine(dir, n);
+                    if (!File.Exists(f)) continue;
+                    try { using (FileStream fs = File.OpenRead(f)) using (Image src = Image.FromStream(fs)) { img = Scale(src); break; } } catch { }
+                }
+            }
+            return img;
+        }
+
+        static Image Scale(Image src)
+        {
+            int max = 320;
+            double f = Math.Min(1.0, (double)max / Math.Max(src.Width, src.Height));
+            int w = Math.Max(1, (int)(src.Width * f)), h = Math.Max(1, (int)(src.Height * f));
+            Bitmap b = new Bitmap(w, h);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(src, 0, 0, w, h);
+            }
+            return b;
+        }
 
         public string Display
         {
@@ -127,7 +165,10 @@ namespace PartyPlayer
             t.FileName = System.IO.Path.GetFileName(path);
             try { t.Modified = File.GetLastWriteTime(path); } catch { }
             Dictionary<string, string> tags = null;
-            try { long dummy; tags = Id3.Read(path, false, out dummy); } catch { }
+            long audioStart = 0;
+            try { tags = Id3.Read(path, false, out audioStart); } catch { }
+            // Länge schon beim Einlesen bestimmen (für die Playlist-Restzeit); liest nur den ersten MPEG-Frame
+            try { TrackDetails m = new TrackDetails(); TrackDetails.ReadMpeg(path, audioStart, m); t.Duration = m.Duration; } catch { }
             string title = null, artist = null;
             if (tags != null) { tags.TryGetValue("TIT2", out title); tags.TryGetValue("TPE1", out artist); }
             if (string.IsNullOrEmpty(title))
@@ -176,7 +217,13 @@ namespace PartyPlayer
             if (tags.TryGetValue("TDRC", out v) || tags.TryGetValue("TYER", out v)) d.Year = v.Length > 4 ? v.Substring(0, 4) : v;
             if (tags.TryGetValue("TCON", out v)) d.Genre = Id3.GenreName(v);
             if (tags.TryGetValue("TRCK", out v)) d.TrackNo = v;
+            ReadMpeg(path, audioStart, d);
+            return d;
+        }
 
+        // Liest den ersten MPEG-Frame (+ Xing/VBRI) ab audioStart: Bitrate, Samplerate, Kanäle, Länge
+        public static void ReadMpeg(string path, long audioStart, TrackDetails d)
+        {
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 d.FileSize = fs.Length;
@@ -238,7 +285,6 @@ namespace PartyPlayer
                     break;
                 }
             }
-            return d;
         }
     }
 
@@ -310,6 +356,58 @@ namespace PartyPlayer
 
         static void ParseV2(byte[] b, int ver, int flags, Dictionary<string, string> tags, bool all)
         {
+            ForEachFrame(b, ver, flags, (id, ds, dlen) =>
+            {
+                if (Array.IndexOf(Wanted, id) >= 0 && !tags.ContainsKey(id))
+                {
+                    string s = Text(b, ds, dlen);
+                    if (!string.IsNullOrEmpty(s)) tags[id] = s;
+                }
+                return all || !(tags.ContainsKey("TIT2") && tags.ContainsKey("TPE1"));
+            });
+        }
+
+        // Eingebettetes Cover (APIC bzw. PIC bei ID3v2.2). Bevorzugt das Front-Cover (Typ 3).
+        public static byte[] ReadCover(string path)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                byte[] h = new byte[10];
+                if (fs.Read(h, 0, 10) != 10 || h[0] != 'I' || h[1] != 'D' || h[2] != '3') return null;
+                int ver = h[3], flags = h[5];
+                int size = Math.Min((h[6] << 21) | (h[7] << 14) | (h[8] << 7) | h[9], 16 * 1024 * 1024);
+                byte[] b = new byte[size];
+                int read = 0, r;
+                while (read < size && (r = fs.Read(b, read, size - read)) > 0) read += r;
+                if ((flags & 0x80) != 0 && ver < 4) b = Unsync(b, read); else if (read < size) Array.Resize(ref b, read);
+                byte[] best = null; bool bestIsFront = false;
+                ForEachFrame(b, ver, flags, (id, ds, dlen) =>
+                {
+                    if (id != "APIC" && id != "PIC") return true;
+                    int end = ds + dlen, q = ds;
+                    int enc = b[q++];
+                    if (id == "PIC") q += 3;                                    // Bildformat, 3 Zeichen
+                    else { while (q < end && b[q] != 0) q++; q++; }             // MIME-Typ
+                    if (q >= end) return true;
+                    int picType = b[q++];
+                    if (enc == 1 || enc == 2) { while (q + 1 < end && !(b[q] == 0 && b[q + 1] == 0)) q += 2; q += 2; }
+                    else { while (q < end && b[q] != 0) q++; q++; }            // Beschreibung
+                    if (q >= end) return true;
+                    if (best == null || (picType == 3 && !bestIsFront))
+                    {
+                        best = new byte[end - q];
+                        Buffer.BlockCopy(b, q, best, 0, best.Length);
+                        bestIsFront = picType == 3;
+                    }
+                    return !bestIsFront;
+                });
+                return best;
+            }
+        }
+
+        // Läuft über alle Frames eines ID3v2-Tags; callback(id, datenStart, datenLänge) → false bricht ab
+        static void ForEachFrame(byte[] b, int ver, int flags, Func<string, int, int, bool> callback)
+        {
             int p = 0;
             if ((flags & 0x40) != 0 && ver >= 3 && b.Length >= 4)
             {
@@ -339,12 +437,7 @@ namespace PartyPlayer
                 if (fsz <= 0 || ds + fsz > b.Length) break;
                 int dlen = fsz;
                 if (ver == 4 && (fflags & 0x01) != 0) { ds += 4; dlen -= 4; }
-                if (dlen > 0 && Array.IndexOf(Wanted, id) >= 0 && !tags.ContainsKey(id))
-                {
-                    string s = Text(b, ds, dlen);
-                    if (!string.IsNullOrEmpty(s)) tags[id] = s;
-                }
-                if (!all && tags.ContainsKey("TIT2") && tags.ContainsKey("TPE1")) return;
+                if (dlen > 0 && !callback(id, ds, dlen)) return;
                 p = p + hdr + fsz;
             }
         }
@@ -720,6 +813,156 @@ namespace PartyPlayer
         }
     }
 
+    // ------------------------------------------------------------------ Mitte oben: Cover, Countdown, Playlist-Status
+    class NowState
+    {
+        public Track Current, Next;
+        public bool Playing, Paused, Fading, HasNext;
+        public double Countdown;        // Sekunden bis zur Überblendung (bzw. bis Playlist-Ende)
+        public double Progress;         // 0..1: Weg bis zur Überblendung bzw. Fortschritt der Überblendung
+        public int Index, Count;        // Index 0-basiert, -1 = unbekannt
+        public double PlaylistLeft;     // Restzeit der Playlist in Sekunden
+        public bool Repeat;
+    }
+
+    class NowPanel : Control
+    {
+        static readonly Color Pink = Color.FromArgb(255, 80, 140), Dim = Color.FromArgb(150, 150, 165),
+            Fg = Color.FromArgb(235, 235, 240), BarBg = Color.FromArgb(50, 50, 64);
+        NowState st = new NowState();
+        Track coverCurFor, coverNextFor;
+        Image coverCur, coverNext;
+        string lastKey;
+        Font fCap = new Font("Segoe UI", 8f, FontStyle.Bold), fBig = new Font("Segoe UI", 28f, FontStyle.Bold), fSmall = new Font("Segoe UI", 8.5f);
+
+        public NowPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.ResizeRedraw | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        public void SetState(NowState s)
+        {
+            st = s;
+            if (s.Current != coverCurFor) { Swap(ref coverCur, s.Current == null ? null : s.Current.LoadCover()); coverCurFor = s.Current; }
+            if (s.Next != coverNextFor) { Swap(ref coverNext, s.Next == null ? null : s.Next.LoadCover()); coverNextFor = s.Next; }
+            // nur neu zeichnen, wenn sich die Anzeige ändert
+            string key = (s.Current == null ? "" : s.Current.Path) + "|" + (s.Next == null ? "" : s.Next.Path) + "|" + s.Playing + s.Paused + s.Fading +
+                "|" + Fmt(s.Countdown) + "|" + (int)(s.Progress * 200) + "|" + s.Index + "/" + s.Count + "|" + Fmt(s.PlaylistLeft) + s.Repeat;
+            if (key != lastKey) { lastKey = key; Invalidate(); }
+        }
+
+        static void Swap(ref Image field, Image img)
+        {
+            if (field != null) field.Dispose();
+            field = img;
+        }
+
+        static string Fmt(double s)
+        {
+            if (double.IsNaN(s) || s < 0) s = 0;
+            int t = (int)Math.Ceiling(s);
+            return t >= 3600 ? string.Format("{0}:{1:00}:{2:00}", t / 3600, (t / 60) % 60, t % 60) : string.Format("{0}:{1:00}", t / 60, t % 60);
+        }
+
+        static GraphicsPath Rounded(RectangleF r, float rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = rad * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        void DrawCover(Graphics g, RectangleF r, Image img, Color border, float noteSize)
+        {
+            using (GraphicsPath path = Rounded(r, 8))
+            {
+                if (img != null)
+                {
+                    Region old = g.Clip;
+                    g.SetClip(path, CombineMode.Intersect);
+                    // quadratisch zuschneiden (center crop)
+                    float s = Math.Min(img.Width, img.Height);
+                    RectangleF src = new RectangleF((img.Width - s) / 2f, (img.Height - s) / 2f, s, s);
+                    g.DrawImage(img, r, src, GraphicsUnit.Pixel);
+                    g.Clip = old;
+                }
+                else
+                {
+                    using (LinearGradientBrush br = new LinearGradientBrush(r, Color.FromArgb(48, 40, 70), Color.FromArgb(30, 30, 44), 45f))
+                        g.FillPath(br, path);
+                    using (Font f = new Font("Segoe UI Symbol", noteSize))
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(110, border)))
+                    {
+                        StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                        g.DrawString("♫", f, b, r, sf);
+                    }
+                }
+                using (Pen p = new Pen(border, 2f)) g.DrawPath(p, path);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            float size = Math.Min(Height - 26, 150);
+            RectangleF big = new RectangleF(1, 4, size, size);
+            DrawCover(g, big, st.Current != null ? coverCur : null, Pink, size / 4f);
+            if (st.Next != null)
+            {
+                float ns = Math.Max(36, size * 0.36f);
+                RectangleF small = new RectangleF(big.Right - ns * 0.75f, big.Bottom - ns * 0.75f, ns, ns);
+                using (SolidBrush bg = new SolidBrush(BackColor))
+                using (GraphicsPath gp = Rounded(RectangleF.Inflate(small, 3, 3), 9)) g.FillPath(bg, gp);
+                DrawCover(g, small, coverNext, MainForm.NextBlue, ns / 4f);
+            }
+
+            // Textspalte rechts neben dem Cover
+            float x = big.Right + 26, w = Width - x - 2;
+            if (w < 60) return;
+            float y = 6;
+            string cap; Color capColor, bigColor;
+            if (!st.Playing && !st.Paused) { cap = "BEREIT"; capColor = Dim; bigColor = Dim; }
+            else if (st.Fading) { cap = "ÜBERBLENDUNG"; capColor = Pink; bigColor = Fg; }
+            else if (!st.HasNext) { cap = "PLAYLIST ENDET IN"; capColor = Dim; bigColor = Fg; }
+            else { cap = st.Paused ? "PAUSIERT · NÄCHSTER IN" : "NÄCHSTER TITEL IN"; capColor = MainForm.NextBlue; bigColor = st.Countdown <= 10 ? Pink : MainForm.NextBlue; }
+            TextRenderer.DrawText(g, cap, fCap, new Rectangle((int)x - 2, (int)y, (int)w + 2, 18), capColor, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            y += 16;
+            string bigText = (st.Playing || st.Paused) ? Fmt(st.Countdown) : "–:––";
+            TextRenderer.DrawText(g, bigText, fBig, new Point((int)x - 6, (int)y), bigColor, TextFormatFlags.NoPrefix);
+            y += 54;
+
+            // Fortschrittsbalken: bis zur Überblendung (blau) bzw. Verlauf der Überblendung (pink → blau)
+            RectangleF bar = new RectangleF(x, y, Math.Min(w, 170), 5);
+            using (GraphicsPath bp = Rounded(bar, 2.5f)) using (SolidBrush tb = new SolidBrush(BarBg)) g.FillPath(tb, bp);
+            float pr = (float)Math.Max(0, Math.Min(1, st.Progress));
+            if ((st.Playing || st.Paused) && pr > 0.01f)
+            {
+                RectangleF fill = new RectangleF(bar.X, bar.Y, Math.Max(5, bar.Width * pr), bar.Height);
+                using (GraphicsPath fp = Rounded(fill, 2.5f))
+                using (Brush fb = st.Fading ? (Brush)new LinearGradientBrush(bar, Pink, MainForm.NextBlue, 0f) : new SolidBrush(MainForm.NextBlue))
+                    g.FillPath(fb, fp);
+            }
+            y += 16;
+
+            // Playlist-Status
+            string l1 = st.Index >= 0 && st.Count > 0 ? "Titel " + (st.Index + 1) + " von " + st.Count : (st.Count > 0 ? st.Count + " Titel" : "Keine Titel");
+            string l2 = st.Count > 0 ? "Playlist noch " + Fmt(st.PlaylistLeft) : "";
+            TextRenderer.DrawText(g, l1, fSmall, new Rectangle((int)x - 2, (int)y, (int)w + 2, 18), Fg, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            y += 18;
+            TextRenderer.DrawText(g, l2, fSmall, new Rectangle((int)x - 2, (int)y, (int)w + 2, 18), Dim, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
     // ------------------------------------------------------------------ Detail-Box (aktueller + nächster Titel)
     class InfoBox : Control
     {
@@ -794,19 +1037,24 @@ namespace PartyPlayer
                 y += 5;
                 using (Pen pen = new Pen(Border)) g.DrawLine(pen, x, y - 3, Width - 12, y - 3);
                 TrackDetails n = next.Details;
-                TextRenderer.DrawText(g, "NÄCHSTER TITEL", fCap, new Point(x - 3, y), Cap);
+                TextRenderer.DrawText(g, "NÄCHSTER TITEL", fCap, new Point(x - 3, y), MainForm.NextBlue);
                 y += line + 1;
-                Row(g, x, ref y, keyW, valW, line, "Album", Join(n.Album, n.Year));
+                Row(g, x, ref y, keyW, valW, line, "Album", Join(n.Album, n.Year), MainForm.NextBlue);
                 if (y + line <= Height - 4)
                     Row(g, x, ref y, keyW, valW, line, "Format", Join(Len(n.Duration), n.Bitrate > 0 ? n.Bitrate + " kbit/s" : null,
-                        n.SampleRate > 0 ? (n.SampleRate / 1000.0).ToString("0.#") + " kHz" : null));
+                        n.SampleRate > 0 ? (n.SampleRate / 1000.0).ToString("0.#") + " kHz" : null), MainForm.NextBlue);
             }
         }
 
         void Row(Graphics g, int x, ref int y, int keyW, int valW, int line, string key, string val)
         {
+            Row(g, x, ref y, keyW, valW, line, key, val, Val);
+        }
+
+        void Row(Graphics g, int x, ref int y, int keyW, int valW, int line, string key, string val, Color valColor)
+        {
             TextRenderer.DrawText(g, key, fKey, new Rectangle(x, y, keyW, line), Key, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, string.IsNullOrEmpty(val) ? "–" : val, fVal, new Rectangle(x + keyW, y, valW, line), Val,
+            TextRenderer.DrawText(g, string.IsNullOrEmpty(val) ? "–" : val, fVal, new Rectangle(x + keyW, y, valW, line), valColor,
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             y += line;
         }
@@ -942,6 +1190,8 @@ namespace PartyPlayer
 
         static readonly Color Bg = Color.FromArgb(24, 24, 32), Bg2 = Color.FromArgb(34, 34, 44),
             Fg = Color.FromArgb(235, 235, 240), Dim = Color.FromArgb(150, 150, 165), Accent = Color.FromArgb(255, 80, 140);
+        // Blau = "als Nächstes" (Kopfzeile, Detail-Box und Playlist einheitlich); Pink = "läuft gerade"
+        public static readonly Color NextBlue = Color.FromArgb(120, 185, 255);
 
         Settings settings = new Settings();
         List<Track> library = new List<Track>();
@@ -962,6 +1212,7 @@ namespace PartyPlayer
         Label lblNowCap, lblNow, lblArtist, lblNextCap, lblNext, lblElapsed, lblRemain, lblFolder;
         SeekBar seek;
         InfoBox info;
+        NowPanel now;
         Visualizer viz;
         AudioMeter meter = new AudioMeter();
         Button btnPrev, btnPlay, btnPause, btnStop, btnNext, btnFolder;
@@ -1053,12 +1304,22 @@ namespace PartyPlayer
             Panel header = new Panel { Dock = DockStyle.Top, Height = 196, BackColor = Bg, Padding = new Padding(18, 12, 14, 8) };
             info = new InfoBox { Dock = DockStyle.Right, Width = 370, BackColor = Bg };
             Panel infoGap = new Panel { Dock = DockStyle.Right, Width = 16, BackColor = Bg };
+            now = new NowPanel { Dock = DockStyle.Right, Width = 330, BackColor = Bg };
+            Panel nowGap = new Panel { Dock = DockStyle.Right, Width = 16, BackColor = Bg };
+            // Mittelteil passt sich der Fensterbreite an; links bleiben mind. 280 px für die Titel
+            header.Resize += delegate
+            {
+                int avail = header.ClientSize.Width - header.Padding.Horizontal - info.Width - infoGap.Width - nowGap.Width - 280;
+                int w = Math.Min(340, avail);
+                now.Visible = nowGap.Visible = w >= 240;
+                if (now.Visible) now.Width = w;
+            };
             lblNowCap = MkLabel(9f, FontStyle.Bold, Accent, 20); lblNowCap.Text = "JETZT LÄUFT";
             lblNow = MkLabel(22f, FontStyle.Bold, Fg, 46);
             lblArtist = MkLabel(13f, FontStyle.Regular, Dim, 30);
-            lblNextCap = MkLabel(9f, FontStyle.Bold, Accent, 26); lblNextCap.TextAlign = ContentAlignment.BottomLeft; lblNextCap.Text = "ALS NÄCHSTES";
-            lblNext = MkLabel(12f, FontStyle.Regular, Fg, 26);
-            header.Controls.AddRange(new Control[] { lblNext, lblNextCap, lblArtist, lblNow, lblNowCap, infoGap, info });
+            lblNextCap = MkLabel(9f, FontStyle.Bold, NextBlue, 26); lblNextCap.TextAlign = ContentAlignment.BottomLeft; lblNextCap.Text = "ALS NÄCHSTES";
+            lblNext = MkLabel(12f, FontStyle.Regular, NextBlue, 26);
+            header.Controls.AddRange(new Control[] { lblNext, lblNextCap, lblArtist, lblNow, lblNowCap, nowGap, now, infoGap, info });
 
             // Wellenform + Pegelanzeige
             Panel vizPanel = new Panel { Dock = DockStyle.Top, Height = 78, BackColor = Bg, Padding = new Padding(18, 2, 14, 6) };
@@ -1159,7 +1420,7 @@ namespace PartyPlayer
                     it.ForeColor = Accent;
                     it.Font = new Font(list.Font, FontStyle.Bold);
                 }
-                else if (e.ItemIndex == NextIndex(pos)) it.ForeColor = Color.FromArgb(150, 200, 255);
+                else if (e.ItemIndex == NextIndex(pos)) it.ForeColor = NextBlue;
             }
             e.Item = it;
         }
@@ -1500,6 +1761,54 @@ namespace PartyPlayer
             UpdateUi();
         }
 
+        // Lange Titel: Schrift schrittweise verkleinern (22 → 14 pt), damit möglichst der ganze Titel sichtbar bleibt
+        string fitKey;
+        void FitTitle()
+        {
+            string key = lblNow.Text + "|" + lblNow.Width;
+            if (key == fitKey) return;
+            fitKey = key;
+            float size = 22f;
+            while (size > 14f && TextRenderer.MeasureText(lblNow.Text, new Font("Segoe UI", size, FontStyle.Bold)).Width > lblNow.Width) size -= 1f;
+            if (Math.Abs(lblNow.Font.Size - size) > 0.1f) lblNow.Font = new Font("Segoe UI", size, FontStyle.Bold);
+        }
+
+        void UpdateNowPanel(Track nowT, Track nt)
+        {
+            NowState s = new NowState();
+            s.Current = nowT; s.Next = nt; s.HasNext = nt != null;
+            s.Playing = playing && !paused; s.Paused = paused; s.Fading = fading;
+            s.Repeat = chkRepeat.Checked; s.Count = queue.Count;
+            s.Index = (playing || paused) ? pos : (pos >= 0 && pos < queue.Count ? pos : -1);
+            double remain = 0;
+            if (playing || paused)
+            {
+                double dur = cur.Duration, p = cur.Position;
+                if (dur <= 0 && cur.Track != null) dur = cur.Track.Duration;
+                remain = Math.Max(0, dur - p);
+                if (fading)
+                {
+                    s.Countdown = Math.Max(0, fadeLen - fadeElapsed);
+                    s.Progress = fadeLen > 0 ? fadeElapsed / fadeLen : 1;
+                }
+                else
+                {
+                    // gleiche Rechnung wie in Tick(): Überblendung startet "trigger" Sekunden vor Titelende
+                    double len = Math.Min(CrossfadeSeconds, dur / 2), trigger = Math.Max(len, 0.12);
+                    double until = s.HasNext ? dur - trigger : dur;
+                    s.Countdown = Math.Max(0, until - p);
+                    s.Progress = until > 0 ? p / until : 0;
+                }
+            }
+            else if (nowT != null) remain = nowT.Duration;
+            // Restzeit Playlist: laufender Titel + alle folgenden bis zum Listenende
+            double left = remain;
+            int start = (playing || paused) ? pos + 1 : Math.Max(0, pos) + (nowT != null ? 1 : 0);
+            for (int i = Math.Max(0, start); i < queue.Count; i++) left += queue[i].Duration;
+            s.PlaylistLeft = left;
+            now.SetState(s);
+        }
+
         static string Fmt(double s)
         {
             if (s < 0 || double.IsNaN(s)) s = 0;
@@ -1515,6 +1824,7 @@ namespace PartyPlayer
             if (nowT != null)
             {
                 SetText(lblNow, nowT.Title);
+                FitTitle();
                 SetText(lblArtist, string.IsNullOrEmpty(nowT.Artist) ? " " : nowT.Artist);
             }
             else
@@ -1526,6 +1836,7 @@ namespace PartyPlayer
             Track nt = NextTrack();
             SetText(lblNext, nt != null ? nt.Display : "– Ende der Playlist –");
             info.SetTracks(nowT, nt, (playing || paused) ? cur.Duration : 0);
+            UpdateNowPanel(nowT, nt);
             // aktiven Zustand farbig hervorheben
             Color playBg = playing && !paused ? Accent : Bg, pauseBg = paused ? Accent : Bg;
             if (btnPlay.BackColor != playBg) btnPlay.BackColor = playBg;

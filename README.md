@@ -2,7 +2,7 @@
 
 Ein portabler MP3-Player für Windows, der alle MP3-Dateien eines Ordners **ohne Pause, mit einstellbarer Überblendung** abspielt – ideal für Partys.
 
-Eine einzelne `PartyPlayer.exe` (~60 KB): keine Installation, keine zusätzlichen DLLs. Einfach starten, z. B. vom USB-Stick.
+Eine einzelne `PartyPlayer.exe` (~70 KB): keine Installation, keine zusätzlichen DLLs. Einfach starten, z. B. vom USB-Stick.
 
 ![PartyPlayer – Wiedergabe mit Anzeige des nächsten Titels](docs/screenshot-main.png)
 
@@ -16,6 +16,9 @@ Während der Überblendung zeigt die Kopfzeile den Übergang an; der neue Titel 
 - Reihenfolge: Dateiname, Ordner + Dateiname, Titel, Interpret, Datum – oder **Shuffle**
 - **Überblendung** (Crossfade) zwischen den Titeln, 0–30 Sekunden einstellbar (Equal-Power-Kurve, keine Lautstärkedelle)
 - Anzeige von **aktuellem und nächstem Titel** (aus ID3-Tags, sonst aus dem Dateinamen `Interpret - Titel.mp3`)
+- **Albumcover** des aktuellen (pink umrandet) und des nächsten Titels (blau umrandet) – aus den MP3-Tags oder aus `cover.jpg`/`folder.jpg` im Ordner
+- **Countdown** bis zum nächsten Titel mit Fortschrittsbalken, während der Überblendung mit Verlauf; dazu „Titel x von y“ und Restzeit der Playlist
+- Einheitliche Farben: **Pink** = läuft gerade, **Blau** = kommt als Nächstes (Kopfzeile, Detail-Box, Playlist)
 - **Detail-Box** mit Album, Jahr, Genre, Tracknummer, Bitrate (CBR/VBR), Samplerate, Kanälen, Länge und Dateigröße – für den aktuellen und kompakt für den nächsten Titel
 - **Live-Wellenform** im Regenbogen-Verlauf plus **L/R-Pegelanzeige** mit Spitzenwert-Haltung (über den Pegelmesser von Windows, ohne Zusatzbibliotheken)
 - Abspielen, eigener Pause-Knopf (erneut drücken = fortsetzen), Stopp, Vor/Zurück, Fortschrittsbalken zum Spulen, Lautstärke, Endlos-Wiederholung
