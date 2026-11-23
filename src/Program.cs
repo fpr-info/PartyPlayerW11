@@ -448,6 +448,8 @@ namespace PartyPlayer
         int pos = -1;
         string folder;
         int scanId;
+        bool scanning;
+        DateTime errorUntil;
         Random rnd = new Random();
 
         Deck cur, other;
@@ -573,7 +575,7 @@ namespace PartyPlayer
 
             // Optionen
             FlowLayoutPanel opt = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, BackColor = Bg2, Padding = new Padding(14, 2, 14, 8) };
-            btnFolder = new Button { Text = "📂 Ordner wählen…", AutoSize = true, FlatStyle = FlatStyle.Flat, BackColor = Bg, ForeColor = Fg, Margin = new Padding(3, 3, 12, 3) };
+            btnFolder = new Button { Text = "Ordner wählen…", AutoSize = true, FlatStyle = FlatStyle.Flat, BackColor = Bg, ForeColor = Fg, Margin = new Padding(3, 3, 12, 3) };
             btnFolder.FlatAppearance.BorderColor = Color.FromArgb(70, 70, 85);
             btnFolder.Click += delegate { ChooseFolder(); };
             chkRecursive = new CheckBox { Text = "Unterordner einbeziehen", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
@@ -661,6 +663,7 @@ namespace PartyPlayer
             if (folder.EndsWith(":")) folder += "\\";
             int id = ++scanId;
             bool rec = chkRecursive.Checked;
+            scanning = true;
             status.Text = "Lese Ordner … " + folder;
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -682,6 +685,7 @@ namespace PartyPlayer
                     BeginInvoke((Action)delegate
                     {
                         if (id != scanId) return;
+                        scanning = false;
                         library = tracks;
                         RebuildQueue();
                     });
@@ -937,7 +941,11 @@ namespace PartyPlayer
                 {
                     bool ended = cur.HasPlayed && (st == 1 || st == 8 || st == 10);
                     bool failed = !cur.HasPlayed && cur.Started && (DateTime.Now - cur.StartRequested).TotalSeconds > 6;
-                    if (failed) status.Text = "Datei konnte nicht abgespielt werden: " + (cur.Track != null ? cur.Track.FileName : "");
+                    if (failed)
+                    {
+                        status.Text = "Datei konnte nicht abgespielt werden: " + (cur.Track != null ? cur.Track.FileName : "");
+                        errorUntil = DateTime.Now.AddSeconds(8);
+                    }
                     if (ended || failed)
                     {
                         if (ni >= 0 && !(failed && queue.Count == 1)) StartTransition(ni, 0);
@@ -1001,10 +1009,11 @@ namespace PartyPlayer
                 SetText(lblRemain, "-0:00");
             }
 
-            if (scanId > 0 && status.Text.StartsWith("Lese")) return;
+            if (scanning) return;
             string s = library.Count + " Titel";
             if (folder != null) s += "  ·  " + folder + (chkRecursive.Checked ? "  (inkl. Unterordner)" : "");
-            if (status.Text != s && !status.Text.StartsWith("Datei konnte")) status.Text = s;
+            if (DateTime.Now < errorUntil) return;
+            if (status.Text != s) status.Text = s;
         }
 
         // ---------------- Tastatur / Medientasten

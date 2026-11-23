@@ -4,6 +4,12 @@ Ein portabler MP3-Player für Windows, der alle MP3-Dateien eines Ordners **ohne
 
 Eine einzelne `PartyPlayer.exe` (~45 KB): keine Installation, keine zusätzlichen DLLs. Einfach starten, z. B. vom USB-Stick.
 
+![PartyPlayer – Wiedergabe mit Anzeige des nächsten Titels](docs/screenshot-main.png)
+
+Während der Überblendung zeigt die Kopfzeile den Übergang an; der neue Titel läuft bereits, der alte wird ausgeblendet:
+
+![PartyPlayer – Überblendung zwischen zwei Titeln](docs/screenshot-crossfade.png)
+
 ## Funktionen
 
 - Spielt alle `.mp3` eines Ordners, optional **inkl. Unterordner**
