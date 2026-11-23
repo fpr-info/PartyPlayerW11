@@ -460,7 +460,7 @@ namespace PartyPlayer
 
         Label lblNowCap, lblNow, lblArtist, lblNextCap, lblNext, lblElapsed, lblRemain, lblFolder;
         SeekBar seek;
-        Button btnPrev, btnPlay, btnStop, btnNext, btnFolder;
+        Button btnPrev, btnPlay, btnPause, btnStop, btnNext, btnFolder;
         TrackBar volume;
         CheckBox chkRecursive, chkShuffle, chkRepeat;
         ComboBox cmbOrder;
@@ -565,13 +565,14 @@ namespace PartyPlayer
             // Bedienelemente
             FlowLayoutPanel ctl = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 62, BackColor = Bg2, Padding = new Padding(16, 8, 16, 6), WrapContents = false };
             btnPrev = MkButton("⏮", "Vorheriger Titel (Medientaste)", delegate { Prev(); });
-            btnPlay = MkButton("▶", "Abspielen / Pause (Leertaste)", delegate { PlayPause(); });
+            btnPlay = MkButton("▶", "Abspielen / Fortsetzen", delegate { Play(); });
+            btnPause = MkButton("⏸", "Pause – erneut drücken zum Fortsetzen (Leertaste)", delegate { Pause(); });
             btnStop = MkButton("⏹", "Stopp", delegate { StopAll(); });
             btnNext = MkButton("⏭", "Nächster Titel – mit Überblendung", delegate { Next(); });
             Label lv = new Label { Text = "🔊", Font = new Font("Segoe UI Symbol", 13f), AutoSize = true, Margin = new Padding(18, 10, 0, 0) };
             volume = new TrackBar { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None, Width = 170, Margin = new Padding(0, 8, 0, 0), BackColor = Bg2 };
             volume.ValueChanged += delegate { if (!fading) cur.Volume = volume.Value; };
-            ctl.Controls.AddRange(new Control[] { btnPrev, btnPlay, btnStop, btnNext, lv, volume });
+            ctl.Controls.AddRange(new Control[] { btnPrev, btnPlay, btnPause, btnStop, btnNext, lv, volume });
 
             // Optionen
             FlowLayoutPanel opt = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, BackColor = Bg2, Padding = new Padding(14, 2, 14, 8) };
@@ -842,7 +843,14 @@ namespace PartyPlayer
             cur.Volume = volume.Value;
         }
 
+        // Leertaste / Medientaste: umschalten
         void PlayPause()
+        {
+            if (playing && !paused) Pause(); else Play();
+        }
+
+        // ▶: startet die Wiedergabe bzw. setzt eine Pause fort
+        void Play()
         {
             if (!playing)
             {
@@ -855,12 +863,17 @@ namespace PartyPlayer
                 if (fading) other.Play();
                 paused = false;
             }
-            else
-            {
-                cur.Pause();
-                if (fading) other.Pause();
-                paused = true;
-            }
+            UpdateUi();
+        }
+
+        // ⏸: pausiert; erneutes Drücken setzt fort
+        void Pause()
+        {
+            if (!playing) return;
+            if (paused) { Play(); return; }
+            cur.Pause();
+            if (fading) other.Pause();
+            paused = true;
             UpdateUi();
         }
 
@@ -990,7 +1003,10 @@ namespace PartyPlayer
             SetText(lblNowCap, paused ? "PAUSIERT" : playing ? (fading ? "JETZT LÄUFT  ·  ÜBERBLENDUNG" : "JETZT LÄUFT") : "BEREIT");
             Track nt = NextTrack();
             SetText(lblNext, nt != null ? nt.Display : "– Ende der Playlist –");
-            SetText(btnPlay, playing && !paused ? "⏸" : "▶");
+            // aktiven Zustand farbig hervorheben
+            Color playBg = playing && !paused ? Accent : Bg, pauseBg = paused ? Accent : Bg;
+            if (btnPlay.BackColor != playBg) btnPlay.BackColor = playBg;
+            if (btnPause.BackColor != pauseBg) btnPause.BackColor = pauseBg;
 
             string title = nowT != null && (playing || paused) ? nowT.Display + " – PartyPlayer" : "PartyPlayer";
             if (Text != title) Text = title;

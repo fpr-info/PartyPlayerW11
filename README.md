@@ -16,7 +16,7 @@ Während der Überblendung zeigt die Kopfzeile den Übergang an; der neue Titel 
 - Reihenfolge: Dateiname, Ordner + Dateiname, Titel, Interpret, Datum – oder **Shuffle**
 - **Überblendung** (Crossfade) zwischen den Titeln, 0–30 Sekunden einstellbar (Equal-Power-Kurve, keine Lautstärkedelle)
 - Anzeige von **aktuellem und nächstem Titel** (aus ID3-Tags, sonst aus dem Dateinamen `Interpret - Titel.mp3`)
-- Play/Pause, Stopp, Vor/Zurück, Fortschrittsbalken zum Spulen, Lautstärke, Endlos-Wiederholung
+- Abspielen, eigener Pause-Knopf (erneut drücken = fortsetzen), Stopp, Vor/Zurück, Fortschrittsbalken zum Spulen, Lautstärke, Endlos-Wiederholung
 - Doppelklick auf einen Titel in der Playlist startet ihn (mit kurzer Überblendung)
 - Globale **Medientasten** der Tastatur, Leertaste = Play/Pause, Strg+←/→ = Zurück/Vor
 - Ordner per Drag & Drop ins Fenster ziehen oder als Parameter übergeben: `PartyPlayer.exe "D:\Musik"`
