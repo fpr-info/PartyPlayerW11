@@ -24,8 +24,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
-[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
 
 namespace PartyPlayer
 {
@@ -568,6 +568,8 @@ namespace PartyPlayer
         }
 
         int lastVol = -1;
+        public string Name = "";                                       // "A" oder "B" (für die Mischpult-Anzeige)
+        public int CurrentVolume { get { return Math.Max(0, lastVol); } }
         public int Volume
         {
             set
@@ -589,6 +591,8 @@ namespace PartyPlayer
     class SeekBar : Control
     {
         public double Maximum, Value;
+        public double FadeOutStart = -1;   // ab hier blendet der Titel in den nächsten über (blau markiert)
+        public double FadeInEnd = 0;       // bis hier lief die Überblendung vom vorherigen Titel (pink markiert)
         bool drag; double dragVal;
         public Action<double> SeekRequested;
         public Color BarColor = Color.FromArgb(60, 60, 75), FillColor = Color.FromArgb(255, 80, 140);
@@ -627,6 +631,22 @@ namespace PartyPlayer
             g.Clear(Parent != null ? Parent.BackColor : BackColor);
             int y = Height / 2 - 3, w = Width - 12;
             using (SolidBrush b = new SolidBrush(BarColor)) g.FillRectangle(b, 6, y, w, 6);
+            // Überblend-Zonen: Anfang (vom vorherigen Titel, pink) und Ende (in den nächsten Titel, blau)
+            if (Maximum > 0)
+            {
+                if (FadeInEnd > 0.2)
+                {
+                    float x1 = 6 + w * (float)Math.Min(1, FadeInEnd / Maximum);
+                    using (SolidBrush zb = new SolidBrush(Color.FromArgb(70, FillColor))) g.FillRectangle(zb, 6, y - 4, x1 - 6, 14);
+                    using (Pen zp = new Pen(FillColor, 2)) g.DrawLine(zp, x1, y - 5, x1, y + 11);
+                }
+                if (FadeOutStart >= 0 && FadeOutStart < Maximum)
+                {
+                    float x0 = 6 + w * (float)(FadeOutStart / Maximum);
+                    using (SolidBrush zb = new SolidBrush(Color.FromArgb(80, MainForm.NextBlue))) g.FillRectangle(zb, x0, y - 4, 6 + w - x0, 14);
+                    using (Pen zp = new Pen(MainForm.NextBlue, 2)) g.DrawLine(zp, x0, y - 5, x0, y + 11);
+                }
+            }
             double v = drag ? dragVal : Value;
             float f = Maximum > 0 ? (float)Math.Max(0, Math.Min(1, v / Maximum)) : 0;
             using (SolidBrush b = new SolidBrush(FillColor))
@@ -810,6 +830,136 @@ namespace PartyPlayer
                 if (s >= lit && s != pk) c = Color.FromArgb(45, 45, 58);
                 using (SolidBrush b = new SolidBrush(c)) g.FillRectangle(b, x, y, w, segH);
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ Crossfader im Mischpult-Look
+    // Zeigt die beiden internen Abspiel-Decks A und B. Der Regler steht beim laufenden Deck und
+    // wandert während der Überblendung zum anderen – wie ein DJ den Crossfader schiebt.
+    class Crossfader : Control
+    {
+        public const int Idle = 0, Playing = 1, Cued = 2, FadingOut = 3;
+        string titleA = "", titleB = "", status = "";
+        int roleA, roleB;
+        float knob, volA, volB;
+        string lastKey;
+        static readonly Color Pink = Color.FromArgb(255, 80, 140), Dim = Color.FromArgb(110, 110, 128), Fg = Color.FromArgb(235, 235, 240),
+            Plate = Color.FromArgb(27, 27, 36), Edge = Color.FromArgb(62, 62, 78), Slot = Color.FromArgb(12, 12, 16), Led = Color.FromArgb(44, 44, 56);
+        Font fBadge = new Font("Segoe UI", 9f, FontStyle.Bold), fTitle = new Font("Segoe UI", 8.25f), fCap = new Font("Segoe UI", 6.75f, FontStyle.Bold);
+
+        public Crossfader()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.ResizeRedraw | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        public void SetState(string a, int rA, float vA, string b, int rB, float vB, float knobPos, string statusText)
+        {
+            titleA = a ?? ""; titleB = b ?? ""; roleA = rA; roleB = rB; volA = vA; volB = vB;
+            knob = Math.Max(0, Math.Min(1, knobPos)); status = statusText ?? "";
+            string key = titleA + "|" + titleB + "|" + rA + rB + "|" + (int)(vA * 20) + "/" + (int)(vB * 20) + "|" + (int)(knob * 300) + "|" + status;
+            if (key != lastKey) { lastKey = key; Invalidate(); }
+        }
+
+        static Color RoleColor(int role)
+        {
+            return role == Playing ? Pink : role == Cued ? MainForm.NextBlue : role == FadingOut ? Color.FromArgb(170, 255, 80, 140) : Dim;
+        }
+
+        static GraphicsPath Rounded(RectangleF r, float rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = rad * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        void DeckSide(Graphics g, bool left, string name, string title, int role, float vol, float zoneX, float zoneW)
+        {
+            Color c = RoleColor(role);
+            // Deck-Buchstabe in einem runden Badge
+            float bx = left ? zoneX : zoneX + zoneW - 22;
+            RectangleF badge = new RectangleF(bx, 6, 22, 22);
+            using (SolidBrush bb = new SolidBrush(role == Idle ? Led : c)) g.FillEllipse(bb, badge);
+            TextRenderer.DrawText(g, name, fBadge, Rectangle.Round(badge), role == Idle ? Dim : Color.White,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            // Titel neben dem Badge
+            float tx = left ? bx + 27 : zoneX, tw = zoneW - 27;
+            string label = role == Playing ? "LÄUFT" : role == Cued ? "BEREIT" : role == FadingOut ? "AUS" : "LEER";
+            TextRenderer.DrawText(g, label, fCap, new Rectangle((int)tx, 4, (int)tw, 12), c,
+                TextFormatFlags.NoPrefix | (left ? TextFormatFlags.Left : TextFormatFlags.Right));
+            TextRenderer.DrawText(g, string.IsNullOrEmpty(title) ? "–" : title, fTitle, new Rectangle((int)tx, 16, (int)tw, 16), role == Idle ? Dim : Fg,
+                TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | (left ? TextFormatFlags.Left : TextFormatFlags.Right));
+            // LED-Kette mit der aktuellen Deck-Lautstärke
+            int segs = 12; float segW = (zoneW - (segs - 1) * 2f) / segs;
+            int lit = (int)Math.Round(vol * segs);
+            for (int i = 0; i < segs; i++)
+            {
+                int idx = left ? i : segs - 1 - i;     // Pegel wächst jeweils zur Mitte hin
+                float x = zoneX + i * (segW + 2);
+                Color lc = idx < lit ? (idx >= segs - 2 ? Color.FromArgb(255, 190, 0) : c) : Led;
+                using (SolidBrush lb = new SolidBrush(lc)) g.FillRectangle(lb, x, 37, segW, 5);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            // Frontplatte
+            RectangleF plate = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (GraphicsPath pp = Rounded(plate, 6))
+            {
+                using (LinearGradientBrush pb = new LinearGradientBrush(plate, Color.FromArgb(34, 34, 46), Plate, 90f)) g.FillPath(pb, pp);
+                using (Pen ep = new Pen(Edge)) g.DrawPath(ep, pp);
+            }
+
+            float pad = 10, mid = Math.Max(104, Width * 0.30f);
+            float side = (Width - mid - pad * 4) / 2f;
+            DeckSide(g, true, "A", titleA, roleA, volA, pad, side);
+            DeckSide(g, false, "B", titleB, roleB, volB, Width - pad - side, side);
+
+            // Fader-Bereich in der Mitte
+            float fx = pad * 2 + side, fw = mid;
+            TextRenderer.DrawText(g, "CROSSFADER", fCap, new Rectangle((int)fx, 3, (int)fw, 12), Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+            float slotY = 26, slotX0 = fx + 10, slotX1 = fx + fw - 10;
+            // Skala
+            using (Pen tp = new Pen(Color.FromArgb(80, 80, 98)))
+                for (int i = 0; i <= 10; i++)
+                {
+                    float x = slotX0 + (slotX1 - slotX0) * i / 10f;
+                    float len = (i == 0 || i == 5 || i == 10) ? 6 : 3;
+                    g.DrawLine(tp, x, slotY - 9, x, slotY - 9 + len);
+                    g.DrawLine(tp, x, slotY + 9 - len, x, slotY + 9);
+                }
+            // Schlitz
+            using (GraphicsPath sp = Rounded(new RectangleF(slotX0 - 3, slotY - 2.5f, slotX1 - slotX0 + 6, 5), 2.5f))
+            using (SolidBrush sb = new SolidBrush(Slot)) g.FillPath(sb, sp);
+            // gefahrener Weg in Verlaufsfarbe A → B
+            float kx = slotX0 + (slotX1 - slotX0) * knob;
+            // Reglerknopf (Fader-Kappe mit Griffrillen)
+            RectangleF cap = new RectangleF(kx - 8, slotY - 13, 16, 26);
+            using (GraphicsPath cp = Rounded(cap, 3))
+            {
+                using (SolidBrush sh = new SolidBrush(Color.FromArgb(90, 0, 0, 0))) g.FillPath(sh, Rounded(new RectangleF(cap.X + 1.5f, cap.Y + 2, cap.Width, cap.Height), 3));
+                using (LinearGradientBrush kb = new LinearGradientBrush(cap, Color.FromArgb(225, 225, 232), Color.FromArgb(120, 120, 132), 90f)) g.FillPath(kb, cp);
+                using (Pen kp = new Pen(Color.FromArgb(60, 60, 70))) g.DrawPath(kp, cp);
+            }
+            Color line = knob < 0.02f || knob > 0.98f ? RoleColor(knob < 0.5f ? roleA : roleB) : Pink;
+            using (Pen lp = new Pen(line, 2f)) g.DrawLine(lp, kx, cap.Y + 4, kx, cap.Bottom - 4);
+            using (Pen gp = new Pen(Color.FromArgb(150, 255, 255, 255)))
+            {
+                g.DrawLine(gp, cap.X + 3, cap.Y + 6, cap.X + 5, cap.Y + 6);
+                g.DrawLine(gp, cap.Right - 5, cap.Bottom - 6, cap.Right - 3, cap.Bottom - 6);
+            }
+            TextRenderer.DrawText(g, status, fCap, new Rectangle((int)fx - 6, (int)Height - 14, (int)fw + 12, 12), status.StartsWith("ÜBER") ? Pink : Dim,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
         }
     }
 
@@ -1213,6 +1363,9 @@ namespace PartyPlayer
         SeekBar seek;
         InfoBox info;
         NowPanel now;
+        Crossfader xfader;
+        Deck deckA, deckB;          // feste Zuordnung für die Mischpult-Anzeige (cur/other wechseln sich ab)
+        double fadeInLen;           // Länge der Überblendung, mit der der aktuelle Titel gestartet ist
         Visualizer viz;
         AudioMeter meter = new AudioMeter();
         Button btnPrev, btnPlay, btnPause, btnStop, btnNext, btnFolder;
@@ -1237,6 +1390,8 @@ namespace PartyPlayer
 
             cur = new Deck();
             other = new Deck();
+            deckA = cur; deckA.Name = "A";
+            deckB = other; deckB.Name = "B";
 
             BuildUi();
 
@@ -1335,14 +1490,32 @@ namespace PartyPlayer
             seekPanel.Controls.AddRange(new Control[] { seek, lblRemain, lblElapsed });
 
             // Bedienelemente
-            FlowLayoutPanel ctl = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 62, BackColor = Bg2, Padding = new Padding(16, 8, 16, 6), WrapContents = false };
+            // Bedienleiste: links die Knöpfe, rechts der Crossfader im Mischpult-Look
+            Panel ctlHost = new Panel { Dock = DockStyle.Top, Height = 62, BackColor = Bg2 };
+            FlowLayoutPanel ctl = new FlowLayoutPanel { Dock = DockStyle.Fill, BackColor = Bg2, Padding = new Padding(16, 8, 16, 6), WrapContents = false };
+            xfader = new Crossfader { Dock = DockStyle.Right, Width = 400, BackColor = Bg2 };
+            Panel xfPad = new Panel { Dock = DockStyle.Right, Width = 14, BackColor = Bg2 };
+            Panel xfHolder = new Panel { Dock = DockStyle.Right, Width = 400, BackColor = Bg2, Padding = new Padding(0, 6, 0, 6) };
+            xfader.Dock = DockStyle.Fill;
+            xfHolder.Controls.Add(xfader);
+            ctlHost.Controls.Add(ctl);
+            ctlHost.Controls.Add(xfHolder);
+            ctlHost.Controls.Add(xfPad);
+            // Crossfader nur zeigen, wenn genug Platz neben den Knöpfen ist (Knöpfe + Lautstärke + Info ≈ 660 px)
+            ctlHost.Layout += delegate
+            {
+                int w = Math.Min(460, ctlHost.ClientSize.Width - 620 - xfPad.Width);
+                bool show = w >= 300;
+                if (xfHolder.Visible != show) xfHolder.Visible = show;
+                if (show && xfHolder.Width != w) xfHolder.Width = w;
+            };
             btnPrev = MkButton("⏮", "Vorheriger Titel (Medientaste)", delegate { Prev(); });
             btnPlay = MkButton("▶", "Abspielen / Fortsetzen", delegate { Play(); });
             btnPause = MkButton("⏸", "Pause – erneut drücken zum Fortsetzen (Leertaste)", delegate { Pause(); });
             btnStop = MkButton("⏹", "Stopp", delegate { StopAll(); });
             btnNext = MkButton("⏭", "Nächster Titel – mit Überblendung", delegate { Next(); });
             Label lv = new Label { Text = "🔊", Font = new Font("Segoe UI Symbol", 13f), AutoSize = true, Margin = new Padding(18, 10, 0, 0) };
-            volume = new TrackBar { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None, Width = 170, Margin = new Padding(0, 8, 0, 0), BackColor = Bg2 };
+            volume = new TrackBar { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None, Width = 130, Margin = new Padding(0, 8, 0, 0), BackColor = Bg2 };
             volume.ValueChanged += delegate { if (!fading) cur.Volume = volume.Value; };
             Button btnInfo = MkButton("ⓘ", "Info: Version, Website und Lizenz", delegate { using (AboutForm a = new AboutForm()) a.ShowDialog(this); });
             btnInfo.Margin = new Padding(24, 0, 0, 0);
@@ -1389,7 +1562,7 @@ namespace PartyPlayer
             Controls.Add(list);
             Controls.Add(ss);
             Controls.Add(opt);
-            Controls.Add(ctl);
+            Controls.Add(ctlHost);
             Controls.Add(seekPanel);
             Controls.Add(vizPanel);
             Controls.Add(header);
@@ -1583,6 +1756,7 @@ namespace PartyPlayer
         {
             cur.Stop(); other.Stop();
             fading = false;
+            fadeInLen = 0;
             pos = index;
             cur.Load(queue[index]);
             cur.Volume = volume.Value;
@@ -1607,6 +1781,7 @@ namespace PartyPlayer
             pos = index;
             fadeLen = len;
             fadeElapsed = 0;
+            fadeInLen = len > 0.05 ? len : 0;
             fading = doFade;
             if (!doFade) old.Stop();
             playing = true; paused = false;
@@ -1773,6 +1948,34 @@ namespace PartyPlayer
             if (Math.Abs(lblNow.Font.Size - size) > 0.1f) lblNow.Font = new Font("Segoe UI", size, FontStyle.Bold);
         }
 
+        // Mischpult: Rolle und Lautstärke beider Decks, Reglerposition (0 = A, 1 = B)
+        void UpdateCrossfader(Track nt)
+        {
+            bool active = playing || paused;
+            Func<Deck, int> role = d =>
+            {
+                if (active && d == cur) return Crossfader.Playing;
+                if (active && fading && d == other) return Crossfader.FadingOut;
+                if (d.Track != null && nt != null && d.Track == nt) return Crossfader.Cued;
+                return Crossfader.Idle;
+            };
+            Func<Deck, float> vol = d => (active && (d == cur || (fading && d == other))) ? d.CurrentVolume / 100f : 0f;
+            Func<Deck, float> sideOf = d => d == deckA ? 0f : 1f;
+            float knob = sideOf(cur);
+            string status;
+            if (fading)
+            {
+                float t = (float)Math.Max(0, Math.Min(1, fadeLen > 0 ? fadeElapsed / fadeLen : 1));
+                knob = sideOf(other) + (sideOf(cur) - sideOf(other)) * t;
+                status = "ÜBERBLENDEN " + other.Name + " → " + cur.Name + " · " + Math.Max(0, fadeLen - fadeElapsed).ToString("0.0") + " s";
+            }
+            else if (paused) status = "PAUSE";
+            else if (playing) status = "DECK " + cur.Name + " LÄUFT";
+            else status = "BEREIT";
+            xfader.SetState(deckA.Track != null ? deckA.Track.Title : "", role(deckA), vol(deckA),
+                            deckB.Track != null ? deckB.Track.Title : "", role(deckB), vol(deckB), knob, status);
+        }
+
         void UpdateNowPanel(Track nowT, Track nt)
         {
             NowState s = new NowState();
@@ -1837,6 +2040,7 @@ namespace PartyPlayer
             SetText(lblNext, nt != null ? nt.Display : "– Ende der Playlist –");
             info.SetTracks(nowT, nt, (playing || paused) ? cur.Duration : 0);
             UpdateNowPanel(nowT, nt);
+            UpdateCrossfader(nt);
             // aktiven Zustand farbig hervorheben
             Color playBg = playing && !paused ? Accent : Bg, pauseBg = paused ? Accent : Bg;
             if (btnPlay.BackColor != playBg) btnPlay.BackColor = playBg;
@@ -1848,7 +2052,15 @@ namespace PartyPlayer
             if (playing || paused)
             {
                 double d = cur.Duration, p = cur.Position;
-                if (!seek.Dragging) { seek.Maximum = d; seek.Value = p; seek.Invalidate(); }
+                if (!seek.Dragging)
+                {
+                    seek.Maximum = d; seek.Value = p;
+                    // Überblend-Zonen markieren: Ende = gleiche Rechnung wie in Tick(), Anfang = Länge der Einblendung
+                    double len = Math.Min(CrossfadeSeconds, d / 2);
+                    seek.FadeOutStart = NextTrack() != null && d > 0 ? d - Math.Max(len, 0.12) : -1;
+                    seek.FadeInEnd = fadeInLen;
+                    seek.Invalidate();
+                }
                 SetText(lblElapsed, Fmt(seek.Dragging ? p : p));
                 SetText(lblRemain, "-" + Fmt(d - p));
             }

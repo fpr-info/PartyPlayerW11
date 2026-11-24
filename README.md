@@ -18,6 +18,8 @@ Während der Überblendung zeigt die Kopfzeile den Übergang an; der neue Titel 
 - Anzeige von **aktuellem und nächstem Titel** (aus ID3-Tags, sonst aus dem Dateinamen `Interpret - Titel.mp3`)
 - **Albumcover** des aktuellen (pink umrandet) und des nächsten Titels (blau umrandet) – aus den MP3-Tags oder aus `cover.jpg`/`folder.jpg` im Ordner
 - **Countdown** bis zum nächsten Titel mit Fortschrittsbalken, während der Überblendung mit Verlauf; dazu „Titel x von y“ und Restzeit der Playlist
+- **Crossfader im Mischpult-Look**: zeigt die beiden Decks A und B mit Titel und Pegel; der Regler wandert während der Überblendung sichtbar von einem Deck zum anderen – wie beim DJ
+- **Überblend-Zonen auf dem Fortschrittsbalken**: Ende des Titels blau (hier beginnt der nächste), Anfang pink (so lange lief die Einblendung)
 - Einheitliche Farben: **Pink** = läuft gerade, **Blau** = kommt als Nächstes (Kopfzeile, Detail-Box, Playlist)
 - **Detail-Box** mit Album, Jahr, Genre, Tracknummer, Bitrate (CBR/VBR), Samplerate, Kanälen, Länge und Dateigröße – für den aktuellen und kompakt für den nächsten Titel
 - **Live-Wellenform** im Regenbogen-Verlauf plus **L/R-Pegelanzeige** mit Spitzenwert-Haltung (über den Pegelmesser von Windows, ohne Zusatzbibliotheken)
