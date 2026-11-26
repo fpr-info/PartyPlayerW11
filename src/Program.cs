@@ -1356,6 +1356,11 @@ namespace PartyPlayer
         Deck cur, other;
         bool playing, paused, fading;
         double fadeLen, fadeElapsed;
+        // Pause sanft: Lautstärkefaktor 0…1, der beim Pausieren aus- und beim Fortsetzen eingeblendet wird
+        const double PauseFadeSeconds = 0.8;
+        double pauseGain = 1;
+        int pauseDir;               // -1 = blendet aus (danach Pause), +1 = blendet ein, 0 = ruhig
+        int Master { get { return (int)Math.Round(volume.Value * pauseGain); } }
         Stopwatch clock = Stopwatch.StartNew();
         double lastTick;
 
@@ -1516,7 +1521,7 @@ namespace PartyPlayer
             btnNext = MkButton("⏭", "Nächster Titel – mit Überblendung", delegate { Next(); });
             Label lv = new Label { Text = "🔊", Font = new Font("Segoe UI Symbol", 13f), AutoSize = true, Margin = new Padding(18, 10, 0, 0) };
             volume = new TrackBar { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None, Width = 130, Margin = new Padding(0, 8, 0, 0), BackColor = Bg2 };
-            volume.ValueChanged += delegate { if (!fading) cur.Volume = volume.Value; };
+            volume.ValueChanged += delegate { if (!fading) cur.Volume = Master; };
             Button btnInfo = MkButton("ⓘ", "Info: Version, Website und Lizenz", delegate { using (AboutForm a = new AboutForm()) a.ShowDialog(this); });
             btnInfo.Margin = new Padding(24, 0, 0, 0);
             ctl.Controls.AddRange(new Control[] { btnPrev, btnPlay, btnPause, btnStop, btnNext, lv, volume, btnInfo });
@@ -1759,6 +1764,7 @@ namespace PartyPlayer
             fadeInLen = 0;
             pos = index;
             cur.Load(queue[index]);
+            pauseGain = 1; pauseDir = 0;
             cur.Volume = volume.Value;
             cur.Play();
             playing = true; paused = false;
@@ -1773,7 +1779,7 @@ namespace PartyPlayer
             Deck inc = other;
             if (inc.Track != t || inc.Started) inc.Load(t);
             bool doFade = len > 0.05;
-            inc.Volume = doFade ? 0 : volume.Value;
+            inc.Volume = doFade ? 0 : Master;
             inc.Play();
             Deck old = cur;
             cur = inc;
@@ -1793,13 +1799,13 @@ namespace PartyPlayer
             if (!fading) return;
             other.Stop();
             fading = false;
-            cur.Volume = volume.Value;
+            cur.Volume = Master;
         }
 
         // Leertaste / Medientaste: umschalten
         void PlayPause()
         {
-            if (playing && !paused) Pause(); else Play();
+            if (playing && !paused && pauseDir >= 0) Pause(); else Play();
         }
 
         // ▶: startet die Wiedergabe bzw. setzt eine Pause fort
@@ -1812,28 +1818,54 @@ namespace PartyPlayer
             }
             else if (paused)
             {
+                // leise starten und im Takt einblenden
+                pauseGain = 0; pauseDir = 1;
+                ApplyVolumes();
                 cur.Play();
                 if (fading) other.Play();
                 paused = false;
             }
+            else if (pauseDir < 0) pauseDir = 1;   // Ausblenden abbrechen, wieder einblenden
             UpdateUi();
         }
 
-        // ⏸: pausiert; erneutes Drücken setzt fort
+        // ⏸: blendet aus und pausiert dann; erneutes Drücken setzt fort (mit Einblenden)
         void Pause()
         {
             if (!playing) return;
-            if (paused) { Play(); return; }
+            if (paused || pauseDir < 0) { Play(); return; }
+            pauseDir = -1;
+            UpdateUi();
+        }
+
+        // tatsächliches Anhalten, sobald ausgeblendet ist
+        void PauseNow()
+        {
             cur.Pause();
             if (fading) other.Pause();
             paused = true;
-            UpdateUi();
+            pauseDir = 0;
+        }
+
+        // Lautstärken beider Decks aus Master, Pause-Faktor und Überblendung setzen
+        void ApplyVolumes()
+        {
+            int master = Master;
+            if (fading)
+            {
+                double t = fadeLen > 0 ? Math.Min(1, fadeElapsed / fadeLen) : 1;
+                // Equal-Power-Kurve: keine Lautstärkedelle in der Mitte
+                cur.Volume = (int)Math.Round(master * Math.Sin(t * Math.PI / 2));
+                other.Volume = (int)Math.Round(master * Math.Cos(t * Math.PI / 2));
+            }
+            else cur.Volume = master;
         }
 
         void StopAll()
         {
             cur.Stop(); other.Stop();
             fading = false; playing = false; paused = false;
+            pauseGain = 1; pauseDir = 0;
             list.Invalidate();
             UpdateUi();
         }
@@ -1843,6 +1875,7 @@ namespace PartyPlayer
             int ni = NextIndex(pos);
             if (ni < 0) ni = queue.Count > 0 ? 0 : -1;
             if (ni < 0) return;
+            if (pauseDir < 0) pauseDir = 1;   // Titelwechsel während des Ausblendens: wieder einblenden statt pausieren
             if (playing && !paused) StartTransition(ni, Math.Min(CrossfadeSeconds, 2.0));
             else if (paused) HardPlay(ni);
             else { pos = ni; list.Invalidate(); UpdateUi(); }
@@ -1859,6 +1892,7 @@ namespace PartyPlayer
             if (queue.Count == 0) return;
             int pi = pos - 1;
             if (pi < 0) pi = chkRepeat.Checked ? queue.Count - 1 : 0;
+            if (pauseDir < 0) pauseDir = 1;
             if (playing && !paused) StartTransition(pi, Math.Min(CrossfadeSeconds, 2.0));
             else if (paused) HardPlay(pi);
             else { pos = pi; list.Invalidate(); UpdateUi(); }
@@ -1880,14 +1914,16 @@ namespace PartyPlayer
 
             if (playing && !paused)
             {
-                int master = volume.Value;
+                if (pauseDir != 0)
+                {
+                    pauseGain = Math.Max(0, Math.Min(1, pauseGain + pauseDir * dt / PauseFadeSeconds));
+                    if (pauseDir > 0 && pauseGain >= 1) pauseDir = 0;
+                }
                 if (fading)
                 {
                     fadeElapsed += dt;
                     double t = Math.Min(1, fadeElapsed / fadeLen);
-                    // Equal-Power-Kurve: keine Lautstärkedelle in der Mitte
-                    cur.Volume = (int)Math.Round(master * Math.Sin(t * Math.PI / 2));
-                    other.Volume = (int)Math.Round(master * Math.Cos(t * Math.PI / 2));
+                    ApplyVolumes();
                     int os = other.State;
                     if (t >= 1 || (other.HasPlayed && (os == 1 || os == 8 || os == 10))) FinishFade();
                 }
@@ -1918,7 +1954,9 @@ namespace PartyPlayer
                         else StopAll();
                     }
                 }
-                if (!fading) cur.Volume = master;
+                if (!fading) cur.Volume = Master;
+                // ausgeblendet: jetzt wirklich anhalten
+                if (pauseDir < 0 && pauseGain <= 0) PauseNow();
             }
 
             // Wellenform/Pegel: nur während der Wiedergabe echte Werte, sonst ausklingen lassen
@@ -2042,7 +2080,8 @@ namespace PartyPlayer
             UpdateNowPanel(nowT, nt);
             UpdateCrossfader(nt);
             // aktiven Zustand farbig hervorheben
-            Color playBg = playing && !paused ? Accent : Bg, pauseBg = paused ? Accent : Bg;
+            bool pausing = paused || pauseDir < 0;
+            Color playBg = playing && !pausing ? Accent : Bg, pauseBg = pausing ? Accent : Bg;
             if (btnPlay.BackColor != playBg) btnPlay.BackColor = playBg;
             if (btnPause.BackColor != pauseBg) btnPause.BackColor = pauseBg;
 
