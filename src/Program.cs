@@ -15,6 +15,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -24,8 +25,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
 
 namespace PartyPlayer
 {
@@ -114,16 +115,31 @@ namespace PartyPlayer
                 try { using (MemoryStream ms = new MemoryStream(data)) using (Image src = Image.FromStream(ms)) img = Scale(src); } catch { img = null; }
             if (img == null)
             {
-                string dir = System.IO.Path.GetDirectoryName(Path);
-                foreach (string n in FolderImages)
-                {
-                    string f = System.IO.Path.Combine(dir, n);
-                    if (!File.Exists(f)) continue;
-                    try { using (FileStream fs = File.OpenRead(f)) using (Image src = Image.FromStream(fs)) { img = Scale(src); break; } } catch { }
-                }
+                string f = FolderImage(Path);
+                if (f != null)
+                    try { using (FileStream fs = File.OpenRead(f)) using (Image src = Image.FromStream(fs)) img = Scale(src); } catch { }
             }
+            // zuletzt: online gefundenes Cover (MusicBrainz / Cover Art Archive, lokal zwischengespeichert)
+            if (img == null && Online != null && Online.CoverFile != null && File.Exists(Online.CoverFile))
+                try { using (FileStream fs = File.OpenRead(Online.CoverFile)) using (Image src = Image.FromStream(fs)) img = Scale(src); } catch { }
             return img;
         }
+
+        public static string FolderImage(string path)
+        {
+            string dir = System.IO.Path.GetDirectoryName(path);
+            foreach (string n in FolderImages)
+            {
+                string f = System.IO.Path.Combine(dir, n);
+                if (File.Exists(f)) return f;
+            }
+            return null;
+        }
+
+        // Ergebnis der Online-Suche (nur im UI-Thread gesetzt); OnlineQueued verhindert doppelte Anfragen
+        public OnlineInfo Online;
+        public bool OnlineQueued;
+        public DateTime OnlineRetryAt;   // nach Netzwerkfehler: frühester neuer Versuch
 
         static Image Scale(Image src)
         {
@@ -963,6 +979,319 @@ namespace PartyPlayer
         }
     }
 
+    // ------------------------------------------------------------------ Online: Album + Cover von MusicBrainz / Cover Art Archive
+    class OnlineInfo
+    {
+        public string Album, Year, CoverFile;
+    }
+
+    // Sucht Album und Cover erst, wenn ein Titel läuft oder als Nächstes dran ist – nicht beim Einlesen.
+    // Ein Hintergrund-Thread arbeitet die Anfragen nacheinander ab und hält die MusicBrainz-Regel
+    // (höchstens 1 Anfrage pro Sekunde) ein. Ergebnisse – auch "nichts gefunden" – werden in
+    // %LOCALAPPDATA%\PartyPlayer\Online zwischengespeichert, damit jeder Titel nur einmal abgefragt wird.
+    static class OnlineLookup
+    {
+        public static bool Enabled = true;
+        static readonly List<Track> pending = new List<Track>();
+        static readonly AutoResetEvent signal = new AutoResetEvent(false);
+        static Thread worker;
+        static Control owner;
+        static Action<Track> found;
+        static DateTime nextMb = DateTime.MinValue;
+        static string cacheDir;
+        const int MissRetryDays = 30;
+
+        static string UserAgent
+        {
+            get
+            {
+                Version v = typeof(OnlineLookup).Assembly.GetName().Version;
+                return "PartyPlayerW11/" + v.Major + "." + v.Minor + "." + v.Build + " ( " + AboutForm.Website + " )";
+            }
+        }
+
+        public static void Init(Control ui, Action<Track> onFound)
+        {
+            owner = ui; found = onFound;
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }   // TLS 1.2
+            cacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Path.Combine("PartyPlayer", "Online"));
+            worker = new Thread(Run) { IsBackground = true, Name = "OnlineLookup", Priority = ThreadPriority.BelowNormal };
+            worker.Start();
+        }
+
+        // Aus dem UI-Thread: Titel vormerken. Der laufende Titel kommt vor den nächsten.
+        public static void Request(Track t, bool urgent)
+        {
+            if (t == null || !Enabled || worker == null) return;
+            lock (pending)
+            {
+                if (!t.OnlineQueued && DateTime.UtcNow < t.OnlineRetryAt) return;
+                if (t.OnlineQueued)
+                {
+                    if (urgent && pending.Remove(t)) pending.Insert(0, t);
+                    return;
+                }
+                t.OnlineQueued = true;
+                if (urgent) pending.Insert(0, t); else pending.Add(t);
+            }
+            signal.Set();
+        }
+
+        static void Run()
+        {
+            while (true)
+            {
+                Track t = null;
+                lock (pending) if (pending.Count > 0) { t = pending[0]; pending.RemoveAt(0); }
+                if (t == null) { signal.WaitOne(); continue; }
+                OnlineInfo info = null;
+                bool retry = false;
+                try { info = Lookup(t, out retry); } catch { }
+                try
+                {
+                    if (retry) owner.BeginInvoke((Action)delegate { t.OnlineQueued = false; t.OnlineRetryAt = DateTime.UtcNow.AddMinutes(1); });
+                    else if (info != null) owner.BeginInvoke((Action)delegate { t.Online = info; if (found != null) found(t); });
+                }
+                catch { }
+            }
+        }
+
+        static OnlineInfo Lookup(Track t, out bool networkError)
+        {
+            networkError = false;
+            if (string.IsNullOrEmpty(t.Artist) || string.IsNullOrEmpty(t.Title)) return null;   // nur Titel ist zu ungenau
+            // Nur nachschlagen, wenn wirklich etwas fehlt: Cover oder Album
+            bool hasCover = Track.FolderImage(t.Path) != null;
+            if (!hasCover) try { hasCover = Id3.ReadCover(t.Path) != null; } catch { }
+            bool hasAlbum = false;
+            try
+            {
+                long s; string a;
+                hasAlbum = Id3.Read(t.Path, true, out s).TryGetValue("TALB", out a) && !string.IsNullOrEmpty(a);
+            }
+            catch { }
+            if (hasCover && hasAlbum) return null;
+
+            string key = Hash(t.Artist.Trim().ToLowerInvariant() + "\n" + t.Title.Trim().ToLowerInvariant());
+            string meta = Path.Combine(cacheDir, key + ".txt"), img = Path.Combine(cacheDir, key + ".img");
+            OnlineInfo info = LoadCache(meta, img);
+            if (info != null) return info.Album == null && info.CoverFile == null ? null : info;
+
+            info = Search(t.Artist, t.Title, t.Duration, img, out networkError);
+            if (info == null && !networkError)
+            {
+                string shortTitle = SimplifyTitle(t.Title);
+                if (shortTitle != t.Title) info = Search(t.Artist, shortTitle, t.Duration, img, out networkError);
+            }
+            if (networkError) return null;   // nicht cachen – später erneut versuchen
+            SaveCache(meta, info);
+            return info;
+        }
+
+        // "Song (Radio Edit) [Remastered] feat. X" → "Song"
+        static string SimplifyTitle(string title)
+        {
+            string s = System.Text.RegularExpressions.Regex.Replace(title, @"\s*[\(\[][^\)\]]*[\)\]]", "");
+            s = System.Text.RegularExpressions.Regex.Replace(s, @"\s+(feat\.?|ft\.?|featuring)\s+.*$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            s = s.Trim();
+            return s.Length == 0 ? title : s;
+        }
+
+        class Candidate { public string ReleaseId, GroupId, Album, Year; public int Score; }
+
+        static OnlineInfo Search(string artist, string title, double duration, string imgFile, out bool networkError)
+        {
+            networkError = false;
+            string q = "recording:\"" + Esc(title) + "\" AND artist:\"" + Esc(artist) + "\"";
+            string url = "https://musicbrainz.org/ws/2/recording?fmt=json&limit=25&query=" + Uri.EscapeDataString(q);
+            byte[] data = Get(url, true, out networkError);
+            if (data == null) return null;
+
+            object root = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 }
+                .DeserializeObject(Encoding.UTF8.GetString(data));
+            List<Candidate> cands = new List<Candidate>();
+            string wantTitle = Norm(title);
+            bool wantVariant = VariantWords.IsMatch(title);
+            foreach (object rec in Arr(Field(root, "recordings")))
+            {
+                if (ToInt(Field(rec, "score")) < 85) continue;
+                // Aufnahme bewerten: gleicher Titel und gleiche Länge wie die MP3, keine Remix-/Live-Version
+                string recTitle = Field(rec, "title") as string ?? "";
+                int recScore = 0;
+                if (Norm(recTitle) == wantTitle) recScore += 6;
+                if (!wantVariant && VariantWords.IsMatch(recTitle)) recScore -= 6;
+                double len = ToInt(Field(rec, "length")) / 1000.0;
+                if (duration > 0 && len > 0) recScore += Math.Abs(len - duration) <= 4 ? 4 : Math.Abs(len - duration) <= 12 ? 2 : 0;
+                foreach (object rel in Arr(Field(rec, "releases")))
+                {
+                    object rg = Field(rel, "release-group");
+                    Candidate c = new Candidate
+                    {
+                        ReleaseId = Field(rel, "id") as string,
+                        GroupId = Field(rg, "id") as string,
+                        Album = Field(rel, "title") as string,
+                        Year = Field(rel, "date") as string,
+                        Score = recScore
+                    };
+                    if (c.ReleaseId == null || string.IsNullOrEmpty(c.Album)) continue;
+                    if (c.Year != null && c.Year.Length > 4) c.Year = c.Year.Substring(0, 4);
+                    // Bevorzugt: offizielles Studioalbum statt Sampler/Single/Bootleg
+                    if ((Field(rel, "status") as string) == "Official") c.Score += 4;
+                    if ((Field(rg, "primary-type") as string) == "Album") c.Score += 3;
+                    if (Arr(Field(rg, "secondary-types")).Length == 0) c.Score += 2;
+                    if (!string.IsNullOrEmpty(c.Year)) c.Score += 1;
+                    cands.Add(c);
+                }
+            }
+            if (cands.Count == 0) return null;
+            // Album, das in vielen Treffern vorkommt (viele Ausgaben), ist meist das bekannte Originalalbum
+            Dictionary<string, int> groupHits = new Dictionary<string, int>();
+            foreach (Candidate c in cands) if (c.GroupId != null) { int n; groupHits.TryGetValue(c.GroupId, out n); groupHits[c.GroupId] = n + 1; }
+            foreach (Candidate c in cands) if (c.GroupId != null) c.Score += Math.Min(4, groupHits[c.GroupId] - 1);
+            cands = cands.OrderByDescending(c => c.Score).ThenBy(c => string.IsNullOrEmpty(c.Year) ? "9999" : c.Year).ToList();
+
+            OnlineInfo info = new OnlineInfo { Album = cands[0].Album, Year = cands[0].Year };
+            // Cover: erst das Gruppen-Cover des besten Albums, dann einzelne Ausgaben (höchstens 4 Anfragen)
+            List<string> tries = new List<string>();
+            if (cands[0].GroupId != null) tries.Add("https://coverartarchive.org/release-group/" + cands[0].GroupId + "/front-250");
+            foreach (Candidate c in cands.Take(3)) tries.Add("https://coverartarchive.org/release/" + c.ReleaseId + "/front-250");
+            foreach (string u in tries.Distinct().Take(4))
+            {
+                bool err;
+                byte[] img = Get(u, false, out err);
+                if (img == null) continue;
+                try
+                {
+                    using (MemoryStream ms = new MemoryStream(img)) using (Image test = Image.FromStream(ms)) { }
+                    Directory.CreateDirectory(Path.GetDirectoryName(imgFile));
+                    File.WriteAllBytes(imgFile, img);
+                    info.CoverFile = imgFile;
+                    break;
+                }
+                catch { }
+            }
+            return info;
+        }
+
+        // HTTP GET; 404 = kein Treffer (kein Fehler). Bei MusicBrainz wird der Abstand von 1 Anfrage/Sek. eingehalten.
+        // MusicBrainz lehnt bei Last zeitweise mit 503 ab → bis zu 3 Versuche mit wachsender Pause
+        static byte[] Get(string url, bool musicBrainz, out bool networkError)
+        {
+            byte[] r = null;
+            networkError = false;
+            for (int attempt = 0; attempt < (musicBrainz ? 3 : 1); attempt++)
+            {
+                r = GetOnce(url, musicBrainz, out networkError);
+                if (r != null || !networkError) break;
+                if (musicBrainz) nextMb = DateTime.UtcNow.AddSeconds(2 + attempt * 3);
+            }
+            return r;
+        }
+
+        static byte[] GetOnce(string url, bool musicBrainz, out bool networkError)
+        {
+            networkError = false;
+            if (musicBrainz)
+            {
+                TimeSpan wait = nextMb - DateTime.UtcNow;
+                if (wait > TimeSpan.Zero) Thread.Sleep(wait);
+                nextMb = DateTime.UtcNow.AddMilliseconds(1100);
+            }
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = UserAgent;
+                req.Accept = musicBrainz ? "application/json" : "image/*";
+                req.Timeout = 15000; req.ReadWriteTimeout = 15000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    s.CopyTo(ms);
+                    return ms.ToArray();
+                }
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse r = ex.Response as HttpWebResponse;
+                // 404 = nichts gefunden; alles andere (kein Netz, 429, 5xx) = später erneut versuchen
+                if (r == null || (int)r.StatusCode >= 500 || (int)r.StatusCode == 429) networkError = true;
+                return null;
+            }
+            catch { networkError = true; return null; }
+        }
+
+        static OnlineInfo LoadCache(string meta, string img)
+        {
+            try
+            {
+                if (!File.Exists(meta)) return null;
+                string[] l = File.ReadAllLines(meta, Encoding.UTF8);
+                if (l.Length < 4 || l[0] != "v1") return null;
+                if (l[1] == "none")
+                {
+                    long ticks;
+                    if (long.TryParse(l[2], out ticks) && (DateTime.UtcNow - new DateTime(ticks, DateTimeKind.Utc)).TotalDays > MissRetryDays) return null;
+                    return new OnlineInfo();
+                }
+                return new OnlineInfo
+                {
+                    Album = l[2].Length == 0 ? null : l[2],
+                    Year = l[3].Length == 0 ? null : l[3],
+                    CoverFile = File.Exists(img) ? img : null
+                };
+            }
+            catch { return null; }
+        }
+
+        static void SaveCache(string meta, OnlineInfo info)
+        {
+            try
+            {
+                Directory.CreateDirectory(cacheDir);
+                string[] l = info == null
+                    ? new[] { "v1", "none", DateTime.UtcNow.Ticks.ToString(), "" }
+                    : new[] { "v1", "ok", info.Album ?? "", info.Year ?? "" };
+                File.WriteAllLines(meta, l, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        static readonly System.Text.RegularExpressions.Regex VariantWords = new System.Text.RegularExpressions.Regex(
+            @"(remix|mix|rmx|version|edit|live|teaser|instrumental|karaoke|acoustic|demo|cover|bootleg|mashup)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        static string Norm(string s)
+        {
+            StringBuilder b = new StringBuilder();
+            foreach (char c in s.ToLowerInvariant()) if (char.IsLetterOrDigit(c)) b.Append(c);
+            return b.ToString();
+        }
+
+        static string Esc(string s) { return s.Replace("\\", "\\\\").Replace("\"", "\\\""); }
+
+        static string Hash(string s)
+        {
+            using (System.Security.Cryptography.SHA1 h = System.Security.Cryptography.SHA1.Create())
+                return BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(s))).Replace("-", "").ToLowerInvariant();
+        }
+
+        static object Field(object o, string k)
+        {
+            Dictionary<string, object> d = o as Dictionary<string, object>;
+            object v;
+            return d != null && d.TryGetValue(k, out v) ? v : null;
+        }
+
+        static object[] Arr(object o) { return o as object[] ?? new object[0]; }
+
+        static int ToInt(object o)
+        {
+            if (o is int) return (int)o;
+            int r; return o != null && int.TryParse(Convert.ToString(o), out r) ? r : 0;
+        }
+    }
+
     // ------------------------------------------------------------------ Mitte oben: Cover, Countdown, Playlist-Status
     class NowState
     {
@@ -1000,6 +1329,14 @@ namespace PartyPlayer
             string key = (s.Current == null ? "" : s.Current.Path) + "|" + (s.Next == null ? "" : s.Next.Path) + "|" + s.Playing + s.Paused + s.Fading +
                 "|" + Fmt(s.Countdown) + "|" + (int)(s.Progress * 200) + "|" + s.Index + "/" + s.Count + "|" + Fmt(s.PlaylistLeft) + s.Repeat;
             if (key != lastKey) { lastKey = key; Invalidate(); }
+        }
+
+        // Online-Cover ist nachträglich eingetroffen → beim nächsten SetState neu laden
+        public void RefreshCover(Track t)
+        {
+            if (t == coverCurFor) coverCurFor = null;
+            if (t == coverNextFor) coverNextFor = null;
+            lastKey = null;
         }
 
         static void Swap(ref Image field, Image img)
@@ -1128,6 +1465,8 @@ namespace PartyPlayer
             SetStyle(ControlStyles.ResizeRedraw | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
         }
 
+        public void Refresh(Track t) { if (t == current || t == next) Invalidate(); }
+
         public void SetTracks(Track cur, Track nxt, double curDuration)
         {
             bool changed = cur != current || nxt != next || Math.Abs(curDuration - currentDuration) > 0.5;
@@ -1176,8 +1515,10 @@ namespace PartyPlayer
             TrackDetails d = current.Details;
             TextRenderer.DrawText(g, "TITEL-DETAILS", fCap, new Point(x - 3, y), Cap);
             y += line + 1;
-            Row(g, x, ref y, keyW, valW, line, "Album", d.Album);
-            Row(g, x, ref y, keyW, valW, line, "Jahr / Genre", Join(d.Year, d.Genre));
+            OnlineInfo o = current.Online;
+            bool albumOnline = string.IsNullOrEmpty(d.Album) && o != null && !string.IsNullOrEmpty(o.Album);
+            Row(g, x, ref y, keyW, valW, line, albumOnline ? "Album (online)" : "Album", albumOnline ? o.Album : d.Album);
+            Row(g, x, ref y, keyW, valW, line, "Jahr / Genre", Join(string.IsNullOrEmpty(d.Year) && o != null ? o.Year : d.Year, d.Genre));
             Row(g, x, ref y, keyW, valW, line, "Track", d.TrackNo);
             Row(g, x, ref y, keyW, valW, line, "Format", d.FormatLine);
             Row(g, x, ref y, keyW, valW, line, "Länge / Größe", Join(Len(currentDuration > 0 ? currentDuration : d.Duration), FmtSize(d.FileSize)));
@@ -1189,7 +1530,10 @@ namespace PartyPlayer
                 TrackDetails n = next.Details;
                 TextRenderer.DrawText(g, "NÄCHSTER TITEL", fCap, new Point(x - 3, y), MainForm.NextBlue);
                 y += line + 1;
-                Row(g, x, ref y, keyW, valW, line, "Album", Join(n.Album, n.Year), MainForm.NextBlue);
+                OnlineInfo no = next.Online;
+                bool nOnline = string.IsNullOrEmpty(n.Album) && no != null && !string.IsNullOrEmpty(no.Album);
+                Row(g, x, ref y, keyW, valW, line, nOnline ? "Album (online)" : "Album",
+                    nOnline ? Join(no.Album, string.IsNullOrEmpty(n.Year) ? no.Year : n.Year) : Join(n.Album, n.Year), MainForm.NextBlue);
                 if (y + line <= Height - 4)
                     Row(g, x, ref y, keyW, valW, line, "Format", Join(Len(n.Duration), n.Bitrate > 0 ? n.Bitrate + " kbit/s" : null,
                         n.SampleRate > 0 ? (n.SampleRate / 1000.0).ToString("0.#") + " kHz" : null), MainForm.NextBlue);
@@ -1240,7 +1584,7 @@ namespace PartyPlayer
             StartPosition = FormStartPosition.CenterParent;
             BackColor = bg; ForeColor = fg;
             Font = new Font("Segoe UI", 9.5f);
-            ClientSize = new Size(440, 330);
+            ClientSize = new Size(440, 380);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             Version v = typeof(AboutForm).Assembly.GetName().Version;
@@ -1265,6 +1609,9 @@ namespace PartyPlayer
             lic.LinkClicked += delegate { Open(LicenseUrl); };
             Controls.Add(lic); y += 24;
             add("Freie Software ohne jede Gewährleistung. Weitergabe und Änderung sind unter den Bedingungen der AGPL-3.0 erlaubt.", 8.5f, FontStyle.Regular, dim, 36);
+            y += 4;
+            add("Online-Cover und Albumdaten", 8.5f, FontStyle.Bold, accent, 20);
+            add("MusicBrainz (musicbrainz.org) und Cover Art Archive (coverartarchive.org)", 8.5f, FontStyle.Regular, dim, 20);
 
             Button ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Size = new Size(90, 30), Location = new Point(ClientSize.Width - 114, ClientSize.Height - 46), FlatStyle = FlatStyle.Flat, BackColor = accent, ForeColor = Color.White };
             ok.FlatAppearance.BorderSize = 0;
@@ -1375,7 +1722,7 @@ namespace PartyPlayer
         AudioMeter meter = new AudioMeter();
         Button btnPrev, btnPlay, btnPause, btnStop, btnNext, btnFolder;
         TrackBar volume;
-        CheckBox chkRecursive, chkShuffle, chkRepeat;
+        CheckBox chkRecursive, chkShuffle, chkRepeat, chkOnline;
         ComboBox cmbOrder;
         NumericUpDown numFade;
         ListView list;
@@ -1409,6 +1756,8 @@ namespace PartyPlayer
             chkRecursive.Checked = settings.GetBool("Recursive", true);
             chkShuffle.Checked = settings.GetBool("Shuffle", false);
             chkRepeat.Checked = settings.GetBool("Repeat", true);
+            chkOnline.Checked = OnlineLookup.Enabled = settings.GetBool("OnlineCovers", true);
+            OnlineLookup.Init(this, delegate (Track t) { now.RefreshCover(t); info.Refresh(t); UpdateNowPanel(CurrentDisplayTrack(), NextTrack()); });
             int ord; int.TryParse(settings.Get("Order", "0"), out ord);
             cmbOrder.SelectedIndex = Math.Max(0, Math.Min(cmbOrder.Items.Count - 1, ord));
             numFade.Value = Math.Max(numFade.Minimum, Math.Min(numFade.Maximum, settings.GetDec("Crossfade", 6)));
@@ -1418,6 +1767,7 @@ namespace PartyPlayer
             chkShuffle.CheckedChanged += delegate { RebuildQueue(); };
             cmbOrder.SelectedIndexChanged += delegate { if (!chkShuffle.Checked) RebuildQueue(); };
             chkRepeat.CheckedChanged += delegate { UpdateUi(); };
+            chkOnline.CheckedChanged += delegate { OnlineLookup.Enabled = chkOnline.Checked; };
 
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 40;
@@ -1425,7 +1775,8 @@ namespace PartyPlayer
             timer.Start();
 
             string f = startFolder ?? settings.Get("Folder", null);
-            if (!string.IsNullOrEmpty(f) && Directory.Exists(f)) LoadFolder(f);
+            // erst einlesen, wenn das Fenster-Handle existiert – sonst geht das BeginInvoke des Scan-Threads ins Leere
+            if (!string.IsNullOrEmpty(f) && Directory.Exists(f)) Load += delegate { LoadFolder(f); };
             UpdateUi();
         }
 
@@ -1537,9 +1888,13 @@ namespace PartyPlayer
             cmbOrder.Items.AddRange(new object[] { "Dateiname", "Ordner + Dateiname", "Titel", "Interpret, dann Titel", "Datum (älteste zuerst)", "Datum (neueste zuerst)" });
             chkShuffle = new CheckBox { Text = "Zufall (Shuffle)", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
             chkRepeat = new CheckBox { Text = "Endlos wiederholen", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
+            chkOnline = new CheckBox { Text = "Cover online suchen", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
+            new ToolTip { AutoPopDelay = 15000 }.SetToolTip(chkOnline, "Fehlen Cover oder Album im MP3, werden sie für den laufenden und den nächsten Titel\n" +
+                "bei MusicBrainz / Cover Art Archive gesucht. Dabei werden Interpret und Titel übertragen.\n" +
+                "Ergebnisse werden lokal zwischengespeichert, jeder Titel wird nur einmal abgefragt.");
             Label lf = new Label { Text = "Überblendung (Sek.):", AutoSize = true, Margin = new Padding(3, 8, 0, 3) };
             numFade = new NumericUpDown { Minimum = 0, Maximum = 30, DecimalPlaces = 1, Increment = 0.5m, Width = 60, Margin = new Padding(3, 5, 3, 3) };
-            opt.Controls.AddRange(new Control[] { btnFolder, chkRecursive, lo, cmbOrder, chkShuffle, chkRepeat, lf, numFade });
+            opt.Controls.AddRange(new Control[] { btnFolder, chkRecursive, lo, cmbOrder, chkShuffle, chkRepeat, lf, numFade, chkOnline });
 
             // Playlist
             list = new ListView
@@ -2059,9 +2414,11 @@ namespace PartyPlayer
 
         static void SetText(Control c, string s) { if (c.Text != s) c.Text = s; }
 
+        Track CurrentDisplayTrack() { return (playing || paused) ? cur.Track : (pos >= 0 && pos < queue.Count ? queue[pos] : null); }
+
         void UpdateUi()
         {
-            Track nowT = (playing || paused) ? cur.Track : (pos >= 0 && pos < queue.Count ? queue[pos] : null);
+            Track nowT = CurrentDisplayTrack();
             if (nowT != null)
             {
                 SetText(lblNow, nowT.Title);
@@ -2077,6 +2434,8 @@ namespace PartyPlayer
             Track nt = NextTrack();
             SetText(lblNext, nt != null ? nt.Display : "– Ende der Playlist –");
             info.SetTracks(nowT, nt, (playing || paused) ? cur.Duration : 0);
+            // Cover/Album online nachschlagen: erst wenn ein Titel läuft bzw. als Nächstes dran ist
+            if (playing || paused) { OnlineLookup.Request(nowT, true); OnlineLookup.Request(nt, false); }
             UpdateNowPanel(nowT, nt);
             UpdateCrossfader(nt);
             // aktiven Zustand farbig hervorheben
@@ -2162,6 +2521,7 @@ namespace PartyPlayer
             settings.Set("Recursive", chkRecursive.Checked);
             settings.Set("Shuffle", chkShuffle.Checked);
             settings.Set("Repeat", chkRepeat.Checked);
+            settings.Set("OnlineCovers", chkOnline.Checked);
             settings.Set("Order", cmbOrder.SelectedIndex);
             settings.Set("Crossfade", numFade.Value);
             settings.Set("Volume", volume.Value);
