@@ -18,6 +18,7 @@ using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -25,8 +26,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
-[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.1.0")]
 
 namespace PartyPlayer
 {
@@ -189,7 +190,7 @@ namespace PartyPlayer
             if (tags != null) { tags.TryGetValue("TIT2", out title); tags.TryGetValue("TPE1", out artist); }
             if (string.IsNullOrEmpty(title))
             {
-                string n = System.IO.Path.GetFileNameWithoutExtension(path);
+                string n = Names.CleanFileName(System.IO.Path.GetFileNameWithoutExtension(path));
                 int i = n.IndexOf(" - ");
                 if (i > 0 && string.IsNullOrEmpty(artist)) { artist = n.Substring(0, i).Trim(); title = n.Substring(i + 3).Trim(); }
                 else title = n;
@@ -197,6 +198,55 @@ namespace PartyPlayer
             t.Title = title;
             t.Artist = artist ?? "";
             return t;
+        }
+    }
+
+    // Bereinigt Interpret/Titel aus Dateinamen und Tags: Tracknummern, YouTube-IDs, "(Official Video)", "Various"
+    static class Names
+    {
+        const RegexOptions I = RegexOptions.IgnoreCase;
+        // "1. ", "01 - ", "03) ", "01 " – aber nicht "99 Luftballons" oder "2 Unlimited"
+        static readonly Regex TrackNo = new Regex(@"^\s*(\d{1,3}\s*[.)]\s*|\d{1,3}\s*-\s+|0\d\s+)");
+        static readonly Regex YtId = new Regex(@"^(.*\S)\s*-([A-Za-z0-9_-]{11})$");
+        static readonly Regex Junk = new Regex(
+            @"\s*[\(\[][^\)\]]*\b(official|offiziell\w*|video|audio|lyrics?|visuali[sz]er|musikvideo|hd|hq|4k|clip)\b[^\)\]]*[\)\]]", I);
+        static readonly Regex Feat = new Regex(@"\s+(feat\.?|ft\.?|featuring|vs\.?|versus)\s+.*$", I);
+        static readonly Regex Various = new Regex(
+            @"^(various( artists)?|va|v\.a\.|diverse( interpreten)?|verschiedene( interpreten)?|compilation|sampler)$", I);
+
+        public static string StripTrackNo(string s)
+        {
+            string r = TrackNo.Replace(s, "").Trim();
+            return r.Length == 0 ? s.Trim() : r;
+        }
+
+        // "Titel-klHwhW8KxFo" → "Titel" (11 Zeichen mit Ziffer, "_" oder mehreren Großbuchstaben)
+        public static string StripYoutubeId(string s)
+        {
+            Match m = YtId.Match(s);
+            if (!m.Success) return s;
+            string id = m.Groups[2].Value;
+            bool looksLikeId = Regex.IsMatch(id, "[0-9_]") || Regex.Matches(id.Substring(1), "[A-Z]").Count >= 2;
+            return looksLikeId ? m.Groups[1].Value.Trim() : s;
+        }
+
+        public static string CleanFileName(string n) { return StripYoutubeId(StripTrackNo(n)); }
+
+        // Suchbegriffe für MusicBrainz
+        public static void SearchTerms(string artistIn, string titleIn, out string artist, out string title)
+        {
+            artist = StripTrackNo((artistIn ?? "").Trim());
+            title = StripYoutubeId((titleIn ?? "").Trim());
+            // Sampler: Interpret "Various", Titel "Echter Interpret / Titel" bzw. "Echter Interpret - Titel"
+            if (Various.IsMatch(artist))
+            {
+                int i = title.IndexOf(" / ");
+                if (i <= 0) i = title.IndexOf(" - ");
+                if (i > 0) { artist = title.Substring(0, i).Trim(); title = title.Substring(i + 3).Trim(); }
+                else artist = "";
+            }
+            title = Junk.Replace(title, "").Replace('_', ' ').Trim();
+            artist = Feat.Replace(artist, "").Replace('_', ' ').Trim();
         }
     }
 
@@ -1072,17 +1122,26 @@ namespace PartyPlayer
             catch { }
             if (hasCover && hasAlbum) return null;
 
-            string key = Hash(t.Artist.Trim().ToLowerInvariant() + "\n" + t.Title.Trim().ToLowerInvariant());
+            string artist, title;
+            Names.SearchTerms(t.Artist, t.Title, out artist, out title);
+            if (artist.Length == 0 || title.Length == 0) return null;
+            string key = Hash(artist.ToLowerInvariant() + "\n" + title.ToLowerInvariant());
             string meta = Path.Combine(cacheDir, key + ".txt"), img = Path.Combine(cacheDir, key + ".img");
             OnlineInfo info = LoadCache(meta, img);
             if (info != null) return info.Album == null && info.CoverFile == null ? null : info;
 
-            info = Search(t.Artist, t.Title, t.Duration, img, out networkError);
+            // 1. bereinigt  2. ohne Klammerzusätze/feat.  3. Interpret und Titel vertauscht (Dateiname "Titel - Interpret")
+            string shortTitle = SimplifyTitle(title), shortArtist = SimplifyTitle(artist);
+            info = Search(artist, title, t.Duration, img, out networkError);
+            if (info == null && !networkError && shortTitle != title)
+                info = Search(artist, shortTitle, t.Duration, img, out networkError);
             if (info == null && !networkError)
-            {
-                string shortTitle = SimplifyTitle(t.Title);
-                if (shortTitle != t.Title) info = Search(t.Artist, shortTitle, t.Duration, img, out networkError);
-            }
+                info = Search(shortTitle, shortArtist, t.Duration, img, out networkError);
+            // 4./5. lockere Suche ohne Phrase (findet z. B. "Over the Rainbow / Simple Gifts"), nur bei exakt passendem Titel und Interpret
+            if (info == null && !networkError)
+                info = Search(artist, shortTitle, t.Duration, img, out networkError, true);
+            if (info == null && !networkError)
+                info = Search(shortTitle, shortArtist, t.Duration, img, out networkError, true);
             if (networkError) return null;   // nicht cachen – später erneut versuchen
             SaveCache(meta, info);
             return info;
@@ -1101,8 +1160,16 @@ namespace PartyPlayer
 
         static OnlineInfo Search(string artist, string title, double duration, string imgFile, out bool networkError)
         {
+            return Search(artist, title, duration, imgFile, out networkError, false);
+        }
+
+        static OnlineInfo Search(string artist, string title, double duration, string imgFile, out bool networkError, bool loose)
+        {
             networkError = false;
-            string q = "recording:\"" + Esc(title) + "\" AND artist:\"" + Esc(artist) + "\"";
+            string q = loose
+                ? "recording:(" + Terms(title) + ") AND artist:(" + Terms(artist) + ")"
+                : "recording:\"" + Esc(title) + "\" AND artist:\"" + Esc(artist) + "\"";
+            string wantArtist = Norm(artist);
             string url = "https://musicbrainz.org/ws/2/recording?fmt=json&limit=25&query=" + Uri.EscapeDataString(q);
             byte[] data = Get(url, true, out networkError);
             if (data == null) return null;
@@ -1117,6 +1184,13 @@ namespace PartyPlayer
                 if (ToInt(Field(rec, "score")) < 85) continue;
                 // Aufnahme bewerten: gleicher Titel und gleiche Länge wie die MP3, keine Remix-/Live-Version
                 string recTitle = Field(rec, "title") as string ?? "";
+                if (loose)
+                {
+                    // lockere Suche liefert auch Fremdtreffer: Titel muss gleich sein, Interpret im Artist-Credit vorkommen
+                    StringBuilder credit = new StringBuilder();
+                    foreach (object ac in Arr(Field(rec, "artist-credit"))) credit.Append(Field(ac, "name") as string).Append(' ');
+                    if (Norm(recTitle) != wantTitle || wantArtist.Length == 0 || !Norm(credit.ToString()).Contains(wantArtist)) continue;
+                }
                 int recScore = 0;
                 if (Norm(recTitle) == wantTitle) recScore += 6;
                 if (!wantVariant && VariantWords.IsMatch(recTitle)) recScore -= 6;
@@ -1227,7 +1301,7 @@ namespace PartyPlayer
             {
                 if (!File.Exists(meta)) return null;
                 string[] l = File.ReadAllLines(meta, Encoding.UTF8);
-                if (l.Length < 4 || l[0] != "v1") return null;
+                if (l.Length < 4 || l[0] != "v2") return null;   // v1 = vor der Bereinigung der Suchbegriffe
                 if (l[1] == "none")
                 {
                     long ticks;
@@ -1250,8 +1324,8 @@ namespace PartyPlayer
             {
                 Directory.CreateDirectory(cacheDir);
                 string[] l = info == null
-                    ? new[] { "v1", "none", DateTime.UtcNow.Ticks.ToString(), "" }
-                    : new[] { "v1", "ok", info.Album ?? "", info.Year ?? "" };
+                    ? new[] { "v2", "none", DateTime.UtcNow.Ticks.ToString(), "" }
+                    : new[] { "v2", "ok", info.Album ?? "", info.Year ?? "" };
                 File.WriteAllLines(meta, l, Encoding.UTF8);
             }
             catch { }
@@ -1269,6 +1343,13 @@ namespace PartyPlayer
         }
 
         static string Esc(string s) { return s.Replace("\\", "\\\\").Replace("\"", "\\\""); }
+
+        // Einzelbegriffe für die lockere Suche: Lucene-Sonderzeichen durch Leerzeichen ersetzen
+        static string Terms(string s)
+        {
+            string r = Regex.Replace(s, @"[+\-&|!(){}\[\]^""~*?:\\/]", " ");
+            return Regex.Replace(r, @"\s+", " ").Trim();
+        }
 
         static string Hash(string s)
         {
