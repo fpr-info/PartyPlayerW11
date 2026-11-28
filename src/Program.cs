@@ -26,8 +26,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
-[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
 
 namespace PartyPlayer
 {
@@ -141,6 +141,7 @@ namespace PartyPlayer
         public OnlineInfo Online;
         public bool OnlineQueued;
         public DateTime OnlineRetryAt;   // nach Netzwerkfehler: frühester neuer Versuch
+        public int OnlineAttempts;       // Zahl der Fehlversuche (für wachsende Pause)
 
         static Image Scale(Image src)
         {
@@ -1096,15 +1097,48 @@ namespace PartyPlayer
                 if (t == null) { signal.WaitOne(); continue; }
                 OnlineInfo info = null;
                 bool retry = false;
-                try { info = Lookup(t, out retry); } catch { }
-                try
+                working = t;
+                try { info = Lookup(t, out retry); } catch (Exception ex) { Log("Fehler " + t.Title + ": " + ex.Message); }
+                working = null;
+                if (retry)
                 {
-                    if (retry) owner.BeginInvoke((Action)delegate { t.OnlineQueued = false; t.OnlineRetryAt = DateTime.UtcNow.AddMinutes(1); });
-                    else if (info != null) owner.BeginInvoke((Action)delegate { t.Online = info; if (found != null) found(t); });
+                    // MusicBrainz ist oft nur kurz überlastet (503): schnell neu versuchen, mit wachsender Pause 10 s, 20 s, 40 s, max. 60 s
+                    int wait = Math.Min(60, 10 << Math.Min(t.OnlineAttempts, 3));
+                    t.OnlineAttempts++;
+                    Log("  → erneuter Versuch in " + wait + " s");
+                    try { owner.BeginInvoke((Action)delegate { t.OnlineQueued = false; t.OnlineRetryAt = DateTime.UtcNow.AddSeconds(wait); }); } catch { }
                 }
-                catch { }
+                else if (info != null) Publish(t, info);
             }
         }
+
+        // Ergebnis an die Oberfläche geben (im UI-Thread)
+        static void Publish(Track t, OnlineInfo info)
+        {
+            try { owner.BeginInvoke((Action)delegate { t.Online = info; if (found != null) found(t); }); } catch { }
+        }
+
+        static Track working;   // Titel, den der Hintergrund-Thread gerade nachschlägt
+        static string lastError = "";
+
+        // Protokoll in %LOCALAPPDATA%\PartyPlayer\Online\lookup.log (max. ~256 KB, danach lookup.old.log)
+        static void Log(string line)
+        {
+            try
+            {
+                Directory.CreateDirectory(cacheDir);
+                string f = Path.Combine(cacheDir, "lookup.log");
+                if (File.Exists(f) && new FileInfo(f).Length > 256 * 1024)
+                {
+                    string old = Path.Combine(cacheDir, "lookup.old.log");
+                    if (File.Exists(old)) File.Delete(old);
+                    File.Move(f, old);
+                }
+                File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + line + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
+
 
         static OnlineInfo Lookup(Track t, out bool networkError)
         {
@@ -1131,6 +1165,8 @@ namespace PartyPlayer
             if (info != null) return info.Album == null && info.CoverFile == null ? null : info;
 
             // 1. bereinigt  2. ohne Klammerzusätze/feat.  3. Interpret und Titel vertauscht (Dateiname "Titel - Interpret")
+            Stopwatch sw = Stopwatch.StartNew();
+            Log("Suche: " + artist + " – " + title + (t.OnlineAttempts > 0 ? "  (Versuch " + (t.OnlineAttempts + 1) + ")" : ""));
             string shortTitle = SimplifyTitle(title), shortArtist = SimplifyTitle(artist);
             info = Search(artist, title, t.Duration, img, out networkError);
             if (info == null && !networkError && shortTitle != title)
@@ -1142,8 +1178,14 @@ namespace PartyPlayer
                 info = Search(artist, shortTitle, t.Duration, img, out networkError, true);
             if (info == null && !networkError)
                 info = Search(shortTitle, shortArtist, t.Duration, img, out networkError, true);
-            if (networkError) return null;   // nicht cachen – später erneut versuchen
+            if (networkError)   // nicht cachen – später erneut versuchen
+            {
+                Log("  → MusicBrainz nicht erreichbar (" + lastError + ") nach " + sw.ElapsedMilliseconds + " ms");
+                return null;
+            }
             SaveCache(meta, info);
+            Log(info == null ? "  → nichts gefunden (" + sw.ElapsedMilliseconds + " ms)"
+                : "  → " + info.Album + (info.Year != null ? " (" + info.Year + ")" : "") + (info.CoverFile != null ? ", mit Cover" : ", ohne Cover") + " (" + sw.ElapsedMilliseconds + " ms)");
             return info;
         }
 
@@ -1225,6 +1267,8 @@ namespace PartyPlayer
             cands = cands.OrderByDescending(c => c.Score).ThenBy(c => string.IsNullOrEmpty(c.Year) ? "9999" : c.Year).ToList();
 
             OnlineInfo info = new OnlineInfo { Album = cands[0].Album, Year = cands[0].Year };
+            // Album sofort anzeigen – das Cover (archive.org, teils langsam) kommt hinterher
+            if (working != null) Publish(working, new OnlineInfo { Album = info.Album, Year = info.Year });
             // Cover: erst das Gruppen-Cover des besten Albums, dann einzelne Ausgaben (höchstens 4 Anfragen)
             List<string> tries = new List<string>();
             if (cands[0].GroupId != null) tries.Add("https://coverartarchive.org/release-group/" + cands[0].GroupId + "/front-250");
@@ -1257,7 +1301,11 @@ namespace PartyPlayer
             {
                 r = GetOnce(url, musicBrainz, out networkError);
                 if (r != null || !networkError) break;
-                if (musicBrainz) nextMb = DateTime.UtcNow.AddSeconds(2 + attempt * 3);
+                if (musicBrainz)
+                {
+                    DateTime pause = DateTime.UtcNow.AddSeconds(2 + attempt * 3);
+                    if (pause > nextMb) nextMb = pause;
+                }
             }
             return r;
         }
@@ -1290,6 +1338,14 @@ namespace PartyPlayer
                 HttpWebResponse r = ex.Response as HttpWebResponse;
                 // 404 = nichts gefunden; alles andere (kein Netz, 429, 5xx) = später erneut versuchen
                 if (r == null || (int)r.StatusCode >= 500 || (int)r.StatusCode == 429) networkError = true;
+                if (musicBrainz && networkError)
+                {
+                    lastError = r == null ? ex.Status.ToString() : "HTTP " + (int)r.StatusCode;
+                    // MusicBrainz nennt bei Überlast oft die Wartezeit (Retry-After, Sekunden)
+                    int ra;
+                    if (r != null && int.TryParse(r.Headers["Retry-After"], out ra) && ra > 0)
+                        nextMb = DateTime.UtcNow.AddSeconds(Math.Min(ra, 30));
+                }
                 return null;
             }
             catch { networkError = true; return null; }
