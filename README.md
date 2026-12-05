@@ -14,7 +14,7 @@ Während der Überblendung zeigt die Kopfzeile den Übergang an; der neue Titel 
 
 - Spielt alle `.mp3` eines Ordners, optional **inkl. Unterordner**
 - Reihenfolge: Dateiname, Ordner + Dateiname, Titel, Interpret, Datum – oder **Shuffle**
-- **Überblendung** (Crossfade) zwischen den Titeln, 0–30 Sekunden einstellbar (Equal-Power-Kurve, keine Lautstärkedelle)
+- **Überblendung** (Crossfade) zwischen den Titeln, 0–30 Sekunden einstellbar. Die Zeit teilt sich in zwei Hälften: erst wird das neue Lied eingeblendet, während das alte noch voll läuft, dann wird das alte ausgeblendet (z. B. 16 s = 2 × 8 s, 6 s = 2 × 3 s)
 - Anzeige von **aktuellem und nächstem Titel** (aus ID3-Tags, sonst aus dem Dateinamen `Interpret - Titel.mp3`)
 - **Albumcover** des aktuellen (pink umrandet) und des nächsten Titels (blau umrandet) – aus den MP3-Tags oder aus `cover.jpg`/`folder.jpg` im Ordner
 - **Cover und Album online nachschlagen**: Fehlen Cover oder Album im MP3, sucht PartyPlayer sie bei [MusicBrainz](https://musicbrainz.org) und im [Cover Art Archive](https://coverartarchive.org) – erst wenn ein Titel läuft bzw. als Nächstes dran ist, nicht beim Einlesen des Ordners. So bleibt die Abfrage im Rahmen von MusicBrainz (max. 1 Anfrage pro Sekunde), und das Cover des nächsten Titels ist schon da, wenn die Überblendung beginnt. Ergebnisse werden in `%LOCALAPPDATA%\PartyPlayer\Online` zwischengespeichert, jeder Titel wird nur einmal abgefragt. Vor der Suche werden Tracknummern, YouTube-IDs und Zusätze wie „(Official Video)“ entfernt; bei Samplern mit Interpret „Various“ wird der echte Interpret aus dem Titel genommen. Übertragen werden nur Interpret und Titel; abschaltbar über „Cover online suchen“. Was gesucht und gefunden wurde, steht in `lookup.log` im selben Ordner

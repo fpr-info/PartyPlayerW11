@@ -26,8 +26,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
-[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
 
 namespace PartyPlayer
 {
@@ -2031,6 +2031,9 @@ namespace PartyPlayer
                 "Ergebnisse werden lokal zwischengespeichert, jeder Titel wird nur einmal abgefragt.");
             Label lf = new Label { Text = "Überblendung (Sek.):", AutoSize = true, Margin = new Padding(3, 8, 0, 3) };
             numFade = new NumericUpDown { Minimum = 0, Maximum = 30, DecimalPlaces = 1, Increment = 0.5m, Width = 60, Margin = new Padding(3, 5, 3, 3) };
+            new ToolTip { AutoPopDelay = 15000 }.SetToolTip(numFade, "Gesamtdauer der Überlappung, aufgeteilt in zwei Hälften:\n" +
+                "erst wird das neue Lied eingeblendet (das alte läuft voll weiter),\n" +
+                "dann wird das alte ausgeblendet. Beispiel: 16 s = 2 × 8 s.");
             opt.Controls.AddRange(new Control[] { btnFolder, chkRecursive, lo, cmbOrder, chkShuffle, chkRepeat, lf, numFade, chkOnline });
 
             // Playlist
@@ -2346,9 +2349,11 @@ namespace PartyPlayer
             if (fading)
             {
                 double t = fadeLen > 0 ? Math.Min(1, fadeElapsed / fadeLen) : 1;
-                // Equal-Power-Kurve: keine Lautstärkedelle in der Mitte
-                cur.Volume = (int)Math.Round(master * Math.Sin(t * Math.PI / 2));
-                other.Volume = (int)Math.Round(master * Math.Cos(t * Math.PI / 2));
+                // Zwei Hälften nacheinander (z. B. 16 s = 2 × 8 s):
+                // 1. Hälfte: neues Lied wird lauter, altes bleibt voll; 2. Hälfte: altes wird leiser, neues bleibt voll
+                double fadeIn = Math.Min(1, t * 2), fadeOut = Math.Max(0, t * 2 - 1);
+                cur.Volume = (int)Math.Round(master * Math.Sin(fadeIn * Math.PI / 2));
+                other.Volume = (int)Math.Round(master * Math.Cos(fadeOut * Math.PI / 2));
             }
             else cur.Volume = master;
         }
