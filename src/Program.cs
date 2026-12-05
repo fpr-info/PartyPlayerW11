@@ -26,8 +26,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
-[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.1.0")]
 
 namespace PartyPlayer
 {
@@ -2595,10 +2595,11 @@ namespace PartyPlayer
                 if (!seek.Dragging)
                 {
                     seek.Maximum = d; seek.Value = p;
-                    // Überblend-Zonen markieren: Ende = gleiche Rechnung wie in Tick(), Anfang = Länge der Einblendung
+                    // Überblend-Zonen markieren: Ende = gleiche Rechnung wie in Tick(). Anfang folgt ebenfalls der aktuellen
+                    // Einstellung (beide Zonen gleich breit), sofern der Titel mit einer Überblendung gestartet ist
                     double len = Math.Min(CrossfadeSeconds, d / 2);
                     seek.FadeOutStart = NextTrack() != null && d > 0 ? d - Math.Max(len, 0.12) : -1;
-                    seek.FadeInEnd = fadeInLen;
+                    seek.FadeInEnd = fadeInLen > 0 ? len : 0;
                     seek.Invalidate();
                 }
                 SetText(lblElapsed, Fmt(seek.Dragging ? p : p));
