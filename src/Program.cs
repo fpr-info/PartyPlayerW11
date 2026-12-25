@@ -1861,7 +1861,8 @@ namespace PartyPlayer
         TrackBar volume;
         CheckBox chkRecursive, chkShuffle, chkRepeat, chkOnline;
         ComboBox cmbOrder;
-        NumericUpDown numFade;
+        NumericUpDown numFade, numSkipFade;
+        bool fadeInManual;          // aktueller Titel wurde von Hand gestartet (Einblend-Zone folgt dann der Titelwechsel-Zeit)
         ListView list;
         ToolStripStatusLabel status;
         System.Windows.Forms.Timer timer;
@@ -1898,6 +1899,7 @@ namespace PartyPlayer
             int ord; int.TryParse(settings.Get("Order", "0"), out ord);
             cmbOrder.SelectedIndex = Math.Max(0, Math.Min(cmbOrder.Items.Count - 1, ord));
             numFade.Value = Math.Max(numFade.Minimum, Math.Min(numFade.Maximum, settings.GetDec("Crossfade", 6)));
+            numSkipFade.Value = Math.Max(numSkipFade.Minimum, Math.Min(numSkipFade.Maximum, settings.GetDec("SkipFade", 2)));
             volume.Value = (int)Math.Max(0, Math.Min(100, settings.GetDec("Volume", 80)));
 
             chkRecursive.CheckedChanged += delegate { if (folder != null) LoadFolder(folder); };
@@ -2034,7 +2036,12 @@ namespace PartyPlayer
             new ToolTip { AutoPopDelay = 15000 }.SetToolTip(numFade, "Gesamtdauer der Überlappung, aufgeteilt in zwei Hälften:\n" +
                 "erst wird das neue Lied eingeblendet (das alte läuft voll weiter),\n" +
                 "dann wird das alte ausgeblendet. Beispiel: 16 s = 2 × 8 s.");
-            opt.Controls.AddRange(new Control[] { btnFolder, chkRecursive, lo, cmbOrder, chkShuffle, chkRepeat, lf, numFade, chkOnline });
+            Label ls = new Label { Text = "bei Titelwechsel (Sek.):", AutoSize = true, Margin = new Padding(3, 8, 0, 3) };
+            numSkipFade = new NumericUpDown { Minimum = 0, Maximum = 30, DecimalPlaces = 1, Increment = 0.5m, Width = 60, Margin = new Padding(3, 5, 12, 3) };
+            new ToolTip { AutoPopDelay = 15000 }.SetToolTip(numSkipFade, "Dauer der Überblendung, wenn du selbst den Titel wechselst\n" +
+                "(⏭ / ⏮, Doppelklick oder Enter in der Playlist, Medientasten).\n" +
+                "Ebenfalls zwei Hälften: erst einblenden, dann ausblenden. 0 = harter Wechsel.");
+            opt.Controls.AddRange(new Control[] { btnFolder, chkRecursive, lo, cmbOrder, chkShuffle, chkRepeat, lf, numFade, ls, numSkipFade, chkOnline });
 
             // Playlist
             list = new ListView
@@ -2240,13 +2247,21 @@ namespace PartyPlayer
 
         // ---------------- Wiedergabe-Steuerung
         double CrossfadeSeconds { get { return (double)numFade.Value; } }
+        // Überblendung bei manuellem Titelwechsel (⏭ / ⏮ / Doppelklick), unabhängig von der automatischen
+        double SkipFadeSeconds { get { return (double)numSkipFade.Value; } }
+
+        void StartSkip(int index)
+        {
+            StartTransition(index, SkipFadeSeconds);
+            fadeInManual = fadeInLen > 0;
+        }
 
         void PlayIndex(int index, bool allowFade)
         {
             if (index < 0 || index >= queue.Count) return;
             if (allowFade && playing && !paused)
             {
-                StartTransition(index, Math.Min(CrossfadeSeconds, 2.0));
+                StartSkip(index);
                 return;
             }
             HardPlay(index);
@@ -2283,6 +2298,7 @@ namespace PartyPlayer
             fadeLen = len;
             fadeElapsed = 0;
             fadeInLen = len > 0.05 ? len : 0;
+            fadeInManual = false;
             fading = doFade;
             if (!doFade) old.Stop();
             playing = true; paused = false;
@@ -2373,7 +2389,7 @@ namespace PartyPlayer
             if (ni < 0) ni = queue.Count > 0 ? 0 : -1;
             if (ni < 0) return;
             if (pauseDir < 0) pauseDir = 1;   // Titelwechsel während des Ausblendens: wieder einblenden statt pausieren
-            if (playing && !paused) StartTransition(ni, Math.Min(CrossfadeSeconds, 2.0));
+            if (playing && !paused) StartSkip(ni);
             else if (paused) HardPlay(ni);
             else { pos = ni; list.Invalidate(); UpdateUi(); }
         }
@@ -2390,7 +2406,7 @@ namespace PartyPlayer
             int pi = pos - 1;
             if (pi < 0) pi = chkRepeat.Checked ? queue.Count - 1 : 0;
             if (pauseDir < 0) pauseDir = 1;
-            if (playing && !paused) StartTransition(pi, Math.Min(CrossfadeSeconds, 2.0));
+            if (playing && !paused) StartSkip(pi);
             else if (paused) HardPlay(pi);
             else { pos = pi; list.Invalidate(); UpdateUi(); }
         }
@@ -2599,7 +2615,7 @@ namespace PartyPlayer
                     // Einstellung (beide Zonen gleich breit), sofern der Titel mit einer Überblendung gestartet ist
                     double len = Math.Min(CrossfadeSeconds, d / 2);
                     seek.FadeOutStart = NextTrack() != null && d > 0 ? d - Math.Max(len, 0.12) : -1;
-                    seek.FadeInEnd = fadeInLen > 0 ? len : 0;
+                    seek.FadeInEnd = fadeInLen > 0 ? (fadeInManual ? Math.Min(SkipFadeSeconds, d / 2) : len) : 0;
                     seek.Invalidate();
                 }
                 SetText(lblElapsed, Fmt(seek.Dragging ? p : p));
@@ -2667,6 +2683,7 @@ namespace PartyPlayer
             settings.Set("OnlineCovers", chkOnline.Checked);
             settings.Set("Order", cmbOrder.SelectedIndex);
             settings.Set("Crossfade", numFade.Value);
+            settings.Set("SkipFade", numSkipFade.Value);
             settings.Set("Volume", volume.Value);
             if (WindowState == FormWindowState.Normal) { settings.Set("Width", Width); settings.Set("Height", Height); }
             settings.Save();

@@ -25,7 +25,7 @@ Während der Überblendung zeigt die Kopfzeile den Übergang an; der neue Titel 
 - **Detail-Box** mit Album, Jahr, Genre, Tracknummer, Bitrate (CBR/VBR), Samplerate, Kanälen, Länge und Dateigröße – für den aktuellen und kompakt für den nächsten Titel
 - **Live-Wellenform** im Regenbogen-Verlauf plus **L/R-Pegelanzeige** mit Spitzenwert-Haltung (über den Pegelmesser von Windows, ohne Zusatzbibliotheken)
 - Abspielen, eigener Pause-Knopf (erneut drücken = fortsetzen), Stopp, Vor/Zurück, Fortschrittsbalken zum Spulen, Lautstärke, Endlos-Wiederholung
-- Doppelklick auf einen Titel in der Playlist startet ihn (mit kurzer Überblendung)
+- Doppelklick auf einen Titel in der Playlist startet ihn (mit kurzer Überblendung; Dauer für ⏭ / ⏮ / Doppelklick separat einstellbar, 0–30 Sekunden, Standard 2 s)
 - Globale **Medientasten** der Tastatur, Leertaste = Play/Pause, Strg+←/→ = Zurück/Vor
 - Ordner per Drag & Drop ins Fenster ziehen oder als Parameter übergeben: `PartyPlayer.exe "D:\Musik"`
 - **Info-Fenster** (ⓘ-Knopf) mit Version, Link zur Projektseite, Lizenz und Datenquellen; Link auf fpr-info.de auch unten rechts in der Statuszeile
