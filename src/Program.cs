@@ -26,8 +26,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyProduct("PartyPlayer W11")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 fpr-info.de – Lizenz: GNU AGPL v3.0")]
-[assembly: System.Reflection.AssemblyVersion("1.7.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.7.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.7.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.7.1.0")]
 
 namespace PartyPlayer
 {
@@ -1748,7 +1748,8 @@ namespace PartyPlayer
             add("Freie Software ohne jede Gewährleistung. Weitergabe und Änderung sind unter den Bedingungen der AGPL-3.0 erlaubt.", 8.5f, FontStyle.Regular, dim, 36);
             y += 4;
             add("Online-Cover und Albumdaten", 8.5f, FontStyle.Bold, accent, 20);
-            add("MusicBrainz (musicbrainz.org) und Cover Art Archive (coverartarchive.org)", 8.5f, FontStyle.Regular, dim, 20);
+            // breiter und zweizeilig: je nach Schriftdarstellung passt der Text nicht in 392 px und wurde abgeschnitten
+            add("MusicBrainz (musicbrainz.org) und Cover Art Archive (coverartarchive.org)", 8.5f, FontStyle.Regular, dim, 36).Width = 412;
 
             Button ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Size = new Size(90, 30), Location = new Point(ClientSize.Width - 114, ClientSize.Height - 46), FlatStyle = FlatStyle.Flat, BackColor = accent, ForeColor = Color.White };
             ok.FlatAppearance.BorderSize = 0;
