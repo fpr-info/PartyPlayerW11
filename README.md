@@ -2,7 +2,7 @@
 
 Ein portabler MP3-Player für Windows, der alle MP3-Dateien eines Ordners **ohne Pause, mit einstellbarer Überblendung** abspielt – ideal für Partys.
 
-Eine einzelne `PartyPlayer.exe` (~90 KB): keine Installation, keine zusätzlichen DLLs. Einfach starten, z. B. vom USB-Stick.
+Eine einzelne `PartyPlayer.exe` (~92 KB): keine Installation, keine zusätzlichen DLLs. Einfach starten, z. B. vom USB-Stick.
 
 ![PartyPlayer – Wiedergabe mit Anzeige des nächsten Titels](docs/screenshot-main.png)
 
